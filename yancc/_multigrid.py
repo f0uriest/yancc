@@ -55,14 +55,20 @@ def get_dke_operators(
     gauge,
     coulomb_log=None,
     mesh=None,
+    Phi1s=None,
     **options,
 ):
     """Get multigrid operators for each field, pitchgrid.
 
+    ``Phi1s``, if given, is the variation of the potential on the surface sampled on
+    the grid of each field.
+
     If ``mesh`` is given, the operators are split across it by species and speed.
     """
+    if Phi1s is None:
+        Phi1s = [None] * len(fields)
     operators = []
-    for field, pitchgrid in zip(fields, pitchgrids):
+    for field, pitchgrid, Phi1 in zip(fields, pitchgrids, Phi1s):
         op = DKE(
             field,
             pitchgrid,
@@ -75,6 +81,7 @@ def get_dke_operators(
             p2=p2,
             gauge=gauge,
             coulomb_log=coulomb_log,
+            Phi1=Phi1,
             **options,
         )
         operators.append(_shard_dke(op, mesh))
@@ -147,6 +154,7 @@ def get_dke_smoothers(
     coulomb_log=None,
     operators=None,
     mesh=None,
+    Phi1s=None,
     **options,
 ):
     """Get the multigrid smoothers for each field, pitchgrid.
@@ -164,14 +172,19 @@ def get_dke_smoothers(
     ``operators``, if given, are the DKE operator on each level built from the same
     arguments, and are shared by the smoothers rather than building new ones.
 
+    ``Phi1s``, if given, is the variation of the potential on the surface sampled on
+    the grid of each field.
+
     If ``mesh`` is given, the smoothers are split across it by species and speed.
     """
     tokens = _parse_smooth_type(smooth_type, _DKE_SMOOTHER_TOKENS)
     weights = _smoother_weights(weight, tokens)
     if operators is None:
         operators = [None] * len(fields)
+    if Phi1s is None:
+        Phi1s = [None] * len(fields)
     smoothers = []
-    for field, pitchgrid, operator in zip(fields, pitchgrids, operators):
+    for field, pitchgrid, operator, Phi1 in zip(fields, pitchgrids, operators, Phi1s):
         if operator is None:
             # every smoother on a level is built from the same operator, which only
             # differs in the axis ordering, so it is built once and relabeled
@@ -188,6 +201,7 @@ def get_dke_smoothers(
                 gauge=gauge,
                 operator_weights=operator_weights,
                 coulomb_log=coulomb_log,
+                Phi1=Phi1,
             )
         common: dict[str, Any] = dict(
             field=field,
@@ -195,6 +209,7 @@ def get_dke_smoothers(
             speedgrid=speedgrid,
             species=species,
             Erho=Erho,
+            Phi1=Phi1,
             background=background,
             potentials=potentials,
             p1=p1,
@@ -427,6 +442,36 @@ def get_grid_resolutions(
         if res != resolutions[-1]:
             resolutions.append(res)
     return resolutions[::-1]
+
+
+def resample_surface_function(
+    f: Float[Array, "nt nz"] | None, fields: list[Field]
+) -> list[Float[Array, "nt nz"]] | None:
+    """Resample a function on the flux surface to the grid of each field.
+
+    Parameters
+    ----------
+    f : jax.Array, shape(nt, nz) or None
+        Function on the flux surface, sampled on a uniform (theta, zeta) grid.
+    fields : list[Field]
+        Fields whose grids to resample to.
+
+    Returns
+    -------
+    fs : list[jax.Array] or None
+        ``f`` on the grid of each field, or None if ``f`` is None.
+    """
+    if f is None:
+        return None
+    f = jnp.asarray(f)
+    return [
+        (
+            f
+            if (field.ntheta, field.nzeta) == f.shape
+            else interpax.fft_interp2d(f, field.ntheta, field.nzeta)
+        )
+        for field in fields
+    ]
 
 
 @eqx.filter_jit

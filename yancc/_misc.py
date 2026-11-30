@@ -11,7 +11,7 @@ from scipy.constants import elementary_charge
 
 from ._sharding import _shard_state
 from .field import Field
-from .species import LocalMaxwellian
+from .species import _JOULE_PER_EV, LocalMaxwellian
 from .velocity_grids import UniformPitchAngleGrid, _AbstractSpeedGrid
 
 
@@ -193,6 +193,32 @@ def radial_magnetic_drift(
     return vmadotgradrho
 
 
+def radial_ExB_drift(
+    field: Field, Phi1: Float[Any, "nt nz"]
+) -> Float[jax.Array, "nt nz"]:
+    """Radial ExB drift 𝐯_E ⋅ ∇ρ from the variation of potential on the surface.
+
+    Parameters
+    ----------
+    field : Field
+        Magnetic field information
+    Phi1 : jax.Array, shape(nt, nz)
+        Variation of the electrostatic potential on the surface, in Volts.
+
+    Returns
+    -------
+    vE : jax.Array, shape(nt, nz)
+        Radial ExB drift, in units of 1/s.
+    """
+    Phi1 = jnp.asarray(Phi1)
+    # v_E . grad(rho) = (B x grad(Phi1)) . grad(rho) / B^2
+    #                 = -(B x grad(rho)) . grad(Phi1) / B^2
+    BxgradrhodotgradPhi1 = (
+        field.B_sub_z * field._dfdt(Phi1) - field.B_sub_t * field._dfdz(Phi1)
+    ) / field.sqrtg
+    return -BxgradrhodotgradPhi1 / field.Bmag**2
+
+
 def dke_rhs(
     field: Field,
     pitchgrid: UniformPitchAngleGrid,
@@ -201,6 +227,7 @@ def dke_rhs(
     Erho: float | Float[Any, ""],
     EparB: float | Float[Any, ""] = 0.0,
     single_rhs: bool = True,
+    Phi1: Float[Any, "nt nz"] | None = None,
 ) -> jax.Array:
     """RHS of DKE as solved in SFINCS.
 
@@ -221,13 +248,18 @@ def dke_rhs(
     single_rhs : bool
         If True, return a single combined rhs vector. If False, return ns*3 rhs, each
         unit drive, for computing the transport matrix.
+    Phi1 : jax.Array, shape(nt, nz), optional
+        Variation of the electrostatic potential on the surface, in Volts. The
+        lowest order distribution of each species is then a Maxwellian times the
+        Boltzmann factor exp(-q Φ₁ / T), driven by both the magnetic and the radial
+        ExB drift.
 
     Returns
     -------
     f : jax.Array
         RHS of linear DKE, with the distribution function flattened in its last dim.
     """
-    rhs = _dke_rhs_3(field, pitchgrid, speedgrid, species)
+    rhs = _dke_rhs_3(field, pitchgrid, speedgrid, species, Phi1)
     if single_rhs:
         forces = _dke_thermodynamic_forces(species, field, Erho, EparB)[
             :, :, None, None, None, None, None
@@ -258,8 +290,9 @@ def _dke_rhs_3(
     pitchgrid: UniformPitchAngleGrid,
     speedgrid: _AbstractSpeedGrid,
     species: list[LocalMaxwellian],
+    Phi1: Float[Any, "nt nz"] | None = None,
 ) -> Float[jax.Array, "3 ns ns nx na nt nz"]:
-    vmadotgradrho = radial_magnetic_drift(field, speedgrid, pitchgrid, species)
+    vdotgradrho = radial_magnetic_drift(field, speedgrid, pitchgrid, species)
     Fs = jax.vmap(jnp.diag, in_axes=1, out_axes=2)(
         jnp.array([sp(speedgrid.x * sp.v_thermal) for sp in species])
     )[:, :, :, None, None, None]
@@ -269,9 +302,21 @@ def _dke_rhs_3(
     ]
     vpar = pitchgrid.xi[None, None, None, :, None, None] * vth * x
     Bvpar = field.Bmag[None, None, None, None, :, :] * vpar
+    # temperature drive multiplies x^2 + q Φ₁ / T, from the radial derivative of
+    # the temperature in the Boltzmann factor
+    x2 = x**2
+    if Phi1 is not None:
+        qs = jnp.array([sp.species.charge for sp in species])
+        Ts = jnp.array([sp.temperature for sp in species]) * _JOULE_PER_EV
+        qPhi1T = (qs[:, None, None] / Ts[:, None, None] * jnp.asarray(Phi1))[
+            None, :, None, None, :, :
+        ]
+        vdotgradrho = vdotgradrho + radial_ExB_drift(field, Phi1)
+        Fs = Fs * jnp.exp(-qPhi1T)
+        x2 = x2 + qPhi1T
 
-    r1 = -vmadotgradrho * Fs
-    r2 = -(x**2) * vmadotgradrho * Fs
+    r1 = -vdotgradrho * Fs
+    r2 = -x2 * vdotgradrho * Fs
     r3 = Bvpar * Fs
     rhs = jnp.array([r1, r2, r3])
     return rhs

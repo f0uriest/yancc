@@ -6,7 +6,23 @@ v0.0.4
 ### New features
 - New ``Field.from_gvec`` constructor to load a flux surface from a GVEC equilibrium,
   given either a ``gvec.State`` or a GVEC run directory.
-
+- ``solve_dke`` has a new argument ``Phi1`` to impose a variation of the electrostatic
+  potential on the flux surface, given in Volts on the ``(theta, zeta)`` grid of the
+  field. The lowest order distribution of each species is then a Maxwellian times the
+  Boltzmann factor ``exp(-q Phi1 / T)``, and the DKE includes the parallel electric field
+  and the radial ExB drift from ``Phi1``.
+- With an imposed ``Phi1``:
+    - ``DKESolution.f`` and the moments computed from it, such as ``"<particle_flux>"``
+      and ``"<heat_flux>"``, include the Boltzmann factor.
+    - ``DKESolution.get("Phi_1")`` returns the imposed ``Phi1``, which is then also used
+      by the outputs that depend on it, such as ``"n"``, ``"p"``, ``"Vperp"`` and the
+      classical fluxes. Without an imposed ``Phi1`` it is still the estimate from
+      quasi-neutrality.
+- New ``DKESolution`` outputs ``"<particle_flux_vE>"`` and ``"<heat_flux_vE>"``: the
+  particle and heat fluxes from the radial ExB drift in the imposed ``Phi1``, zero when
+  there is none. These are not included in ``"<particle_flux>"``, ``"<heat_flux>"`` or
+  the radial current ``"J_rho"``, which vanishes for the ExB drift when ``Phi1``
+  satisfies quasi-neutrality.
 
 ### Bug fixes
 - ``Field.from_vmec``, ``Field.from_booz_xform`` and ``Field.from_ipp_bc`` now find the

@@ -432,6 +432,8 @@ class DKEJacobiSmoother(AbstractYanccOperator):
     operator : DKE, optional
         DKE operator built from the same arguments. If given, it is reused rather
         than building a new one.
+    Phi1 : jax.Array, shape(nt, nz), optional
+        Variation of the electrostatic potential on the surface, in Volts.
 
     """
 
@@ -466,6 +468,7 @@ class DKEJacobiSmoother(AbstractYanccOperator):
         operator_weights: jax.Array | None = None,
         coulomb_log=None,
         operator: DKE | None = None,
+        Phi1: Float[ArrayLike, "nt nz"] | None = None,
     ):
         assert len(axorder) == 5 and set(axorder) == set("sxatz")
         self.field = field
@@ -536,6 +539,7 @@ class DKEJacobiSmoother(AbstractYanccOperator):
                 gauge=gauge,
                 operator_weights=operator_weights,
                 coulomb_log=coulomb_log,
+                Phi1=Phi1,
             )
         mats = operator.block_diagonal(bd_fmt, self.bandwidth, axorder)
 
@@ -759,6 +763,8 @@ class DKEFrozenPlaneSmoother(AbstractYanccOperator):
     operator : DKE, optional
         DKE operator built from the same arguments. If given, it is reused rather
         than building a new one.
+    Phi1 : jax.Array, shape(nt, nz), optional
+        Variation of the electrostatic potential on the surface, in Volts.
 
     """
 
@@ -788,6 +794,7 @@ class DKEFrozenPlaneSmoother(AbstractYanccOperator):
         operator_weights: jax.Array | None = None,
         coulomb_log=None,
         operator: DKE | None = None,
+        Phi1: Float[ArrayLike, "nt nz"] | None = None,
     ):
         self.field = field
         self.pitchgrid = pitchgrid
@@ -813,6 +820,7 @@ class DKEFrozenPlaneSmoother(AbstractYanccOperator):
                 gauge=gauge,
                 operator_weights=operator_weights,
                 coulomb_log=coulomb_log,
+                Phi1=Phi1,
             )
         op = operator
 
@@ -1333,6 +1341,8 @@ class DKEL01LineSmoother(AbstractYanccOperator):
     operator : DKE, optional
         DKE operator built from the same arguments. If given, it is reused rather
         than building a new one.
+    Phi1 : jax.Array, shape(nt, nz), optional
+        Variation of the electrostatic potential on the surface, in Volts.
 
     """
 
@@ -1367,6 +1377,7 @@ class DKEL01LineSmoother(AbstractYanccOperator):
         operator_weights: jax.Array | None = None,
         coulomb_log=None,
         operator: DKE | None = None,
+        Phi1: Float[ArrayLike, "nt nz"] | None = None,
     ):
         if line not in ("t", "z"):
             raise ValueError(f"line must be 't' or 'z', got {line}")
@@ -1412,6 +1423,7 @@ class DKEL01LineSmoother(AbstractYanccOperator):
                 gauge=gauge,
                 operator_weights=operator_weights,
                 coulomb_log=coulomb_log,
+                Phi1=Phi1,
             )
 
         t1 = _l01_line_blocks(operator, W, Q, p1, p2, line)

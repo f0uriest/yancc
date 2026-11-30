@@ -1,0 +1,8 @@
+# SFINCS v3, NCSX wout r/a=0.5 (rN_wish), electron + hydrogen, n=1.5e20 m^-3, T=0.8 keV, dn/dr=-0.4e20 m^-4, dT/dr=-2 keV/m, nu_n=0.00831565 (lnL=17), full FP, full trajectories.
+# Ntheta=15 Nzeta=31 Nxi=60 Nx=6, solverTolerance=1e-8. Imposed (not solved for) Phi1 in the kinetic equation:
+# Phi1 = Phi1_amp * (cos(theta) + 0.5 sin(theta - NFP zeta)), theta = VMEC poloidal angle. Phi1_amp in V, Er in kV/m.
+# Er Phi1_amp FSABFlow_species1 FSABFlow_species2 particleFlux_vm_rHat_species1 particleFlux_vm_rHat_species2 particleFlux_vE_rHat_species1 particleFlux_vE_rHat_species2 heatFlux_vm_rHat_species1 heatFlux_vm_rHat_species2 heatFlux_vE_rHat_species1 heatFlux_vE_rHat_species2
+-3.0000000000e+00 0.0000000000e+00 8.1018263827e-02 4.4719037221e-02 3.0904438097e-07 3.0717301084e-07 0.0000000000e+00 0.0000000000e+00 4.7892683066e-07 5.1284480494e-06 0.0000000000e+00 0.0000000000e+00
+-3.0000000000e+00 4.0000000000e+01 4.9485196516e-02 -8.6653286267e-03 -1.2134778669e-06 -6.6128630939e-07 1.7723139521e-06 8.1613731152e-07 -1.0504839554e-06 2.4955856717e-06 1.1078339486e-06 7.3164414931e-07
+3.0000000000e+00 0.0000000000e+00 -2.3696148941e-01 -2.7417276839e-01 1.9463017288e-07 5.4352501141e-06 0.0000000000e+00 0.0000000000e+00 3.3301344138e-07 1.1242330165e-05 0.0000000000e+00 0.0000000000e+00
+3.0000000000e+00 4.0000000000e+01 -1.3490862599e-01 -1.6232338989e-01 -1.5710598225e-06 6.1569893341e-06 1.5356973724e-06 8.0843941509e-07 -1.3804874579e-06 1.1628176362e-05 1.0042362442e-06 -6.1981899364e-07

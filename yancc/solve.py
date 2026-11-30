@@ -79,6 +79,7 @@ def _build_dke_preconditioner(
     verbose,
     multigrid_options,
     mesh=None,
+    Phi1=None,
 ):
     """Build the default multigrid preconditioner for the DKE at a given Erho."""
     multigrid_options = copy.copy(multigrid_options)
@@ -89,6 +90,7 @@ def _build_dke_preconditioner(
     multigrid_options.setdefault("species", species)
     multigrid_options.setdefault("background", background)
     multigrid_options.setdefault("Erho", Erho)
+    multigrid_options.setdefault("Phi1", Phi1)
     multigrid_options.setdefault("potentials", potentials)
     multigrid_options.setdefault("gauge", "shift")
     multigrid_options.setdefault("verbose", verbose)
@@ -97,7 +99,7 @@ def _build_dke_preconditioner(
 
 
 def _make_dke_solution(
-    f1, rhs, field, pitchgrid, speedgrid, species, Erho, EparB, background
+    f1, rhs, field, pitchgrid, speedgrid, species, Erho, EparB, background, Phi1=None
 ):
     """Wrap a Krylov solution vector as a DKESolution."""
     F0 = jnp.array([sp(speedgrid.x * sp.v_thermal) for sp in species])
@@ -113,6 +115,7 @@ def _make_dke_solution(
         Erho=Erho,
         EparB=EparB,
         background=background,
+        Phi1=Phi1,
     )
 
 
@@ -300,6 +303,7 @@ def solve_dke(  # noqa: C901
     Erho: float | Float[Any, ""],
     EparB: float | Float[Any, ""] = 0.0,
     background: list[LocalMaxwellian] | None = None,
+    Phi1: Float[Any, "nt nz"] | None = None,
     verbose: bool | int = False,
     multigrid_options: dict | None = None,
     throw: bool = False,
@@ -325,6 +329,16 @@ def solve_dke(  # noqa: C901
     background : list[LocalMaxwellian]
         Additional background species to include in the collision operator without
         solving for df.
+    Phi1 : array-like, shape(field.ntheta, field.nzeta), optional
+        Imposed variation of the electrostatic potential on the flux surface, in Volts,
+        on the (theta, zeta) grid of ``field``, ie at ``field.theta`` and
+        ``field.zeta`` in the angles of ``field``. These need not be the angles of the
+        source equilibrium, see the Loading Fields page of the documentation (eg for
+        ``Field.from_vmec`` theta is usually minus the VMEC poloidal angle). The lowest
+        order distribution of each species is then a Maxwellian times the Boltzmann
+        factor exp(-q Φ₁ / T), and the DKE includes the parallel electric field and
+        radial ExB drift from Φ₁. Species densities are the pseudo-densities
+        multiplying the Boltzmann factor. Default is no variation.
     verbose: bool, int
         Level of verbosity:
 
@@ -398,6 +412,13 @@ def solve_dke(  # noqa: C901
 
     Erho = jnp.asarray(Erho)
     EparB = jnp.asarray(EparB)
+    if Phi1 is not None:
+        Phi1 = jnp.asarray(Phi1)
+        if Phi1.shape != (field.ntheta, field.nzeta):
+            raise ValueError(
+                f"Phi1 must have shape (ntheta, nzeta)={(field.ntheta, field.nzeta)}"
+                f", got {Phi1.shape}"
+            )
 
     if verbose and not skip_init_print:
         _print_field_summary(field)
@@ -422,6 +443,7 @@ def solve_dke(  # noqa: C901
             verbose,
             multigrid_options,
             mesh,
+            Phi1,
         )
     # a no-op for a preconditioner already built on the mesh, otherwise moves it there
     M = _shard_dke(_freeze_preconditioner(M), mesh)
@@ -447,6 +469,7 @@ def solve_dke(  # noqa: C901
         gauge=False,
         operator_weights=operator_weights,
         coulomb_log=coulomb_log,
+        Phi1=Phi1,
     )
 
     A, B, C = _shard_dke((A, B, C), mesh)
@@ -474,7 +497,10 @@ def solve_dke(  # noqa: C901
     size = int(np.prod(shape))
     nsrc = 2 * len(species)
     # the constraint equations have zero rhs
-    rhs = (dke_rhs(field, pitchgrid, speedgrid, species, Erho, EparB), jnp.zeros(nsrc))
+    rhs = (
+        dke_rhs(field, pitchgrid, speedgrid, species, Erho, EparB, Phi1=Phi1),
+        jnp.zeros(nsrc),
+    )
     # The bordered operators act on (f, sources) tuples, so f stays a separate array
     # that can be split across devices along with the operators acting on it.
     if f1 is None:
@@ -533,7 +559,7 @@ def solve_dke(  # noqa: C901
         )
 
     sol = _make_dke_solution(
-        f1, rhs[0], field, pitchgrid, speedgrid, species, Erho, EparB, background
+        f1, rhs[0], field, pitchgrid, speedgrid, species, Erho, EparB, background, Phi1
     )
     sol = eqx.tree_at(lambda s: s.f1, sol, _shard_sx(sol.f1, mesh))
 
@@ -803,7 +829,7 @@ def solve_dke_ambipolar(  # noqa: C901
     multigrid_options = (
         {} if multigrid_options is None else copy.copy(multigrid_options)
     )
-    for key in ["f1", "U", "skip_init_print"]:
+    for key in ["f1", "U", "skip_init_print", "Phi1"]:
         if key in options:
             raise ValueError(f"solve_dke_ambipolar does not accept option '{key}'")
     root_options = {} if root_options is None else copy.copy(root_options)

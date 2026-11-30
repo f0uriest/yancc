@@ -18,7 +18,17 @@ from yancc._collisions import (
     RosenbluthPotentials,
 )
 from yancc._linalg import banded_to_dense
-from yancc.species import Electron, GlobalMaxwellian, Hydrogen, _Estar, _nustar
+from yancc._misc import radial_ExB_drift
+from yancc.field import Field
+from yancc.species import (
+    _JOULE_PER_EV,
+    Electron,
+    GlobalMaxwellian,
+    Hydrogen,
+    _Estar,
+    _nustar,
+)
+from yancc.velocity_grids import MaxwellSpeedGrid, UniformPitchAngleGrid
 
 
 def to_axorder(A, sizes, axorder):
@@ -842,6 +852,70 @@ def _check_transpose_protocol(op):
 def test_mdke_operator_transpose_protocol(cls, field, pitchgrid):
     op = getattr(trajectories, cls)(field, pitchgrid, np.array(1e3))
     _check_transpose_protocol(op)
+
+
+def test_dke_Phi1_collisionless_invariant(species2):
+    """Collisionless DKE with Phi_1 annihilates functions of total energy and mu.
+
+    With no radial electric field the trajectories conserve the total energy
+    W = m v^2 / 2 + q Phi_1 and the magnetic moment mu, so streaming, mirror force
+    and the parallel electric field from Phi_1 must cancel on any f(W, mu), up to
+    the same discretization error as without Phi_1. Also checks the radial ExB drift
+    against the magnetic drift sign convention.
+    """
+    nt, nz, NFP = 21, 21, 5
+    theta = np.linspace(0, 2 * np.pi, nt, endpoint=False)[:, None]
+    zeta = np.linspace(0, 2 * np.pi / NFP, nz, endpoint=False)[None, :]
+    Bmag = (
+        2.5
+        + 0.25 * np.cos(NFP * zeta)
+        - 0.11 * np.cos(theta - NFP * zeta)
+        - 0.05 * np.cos(theta)
+    )
+    field = Field.from_boozer(
+        rho=0.5, Bmag=Bmag, I=0.3, G=14.4, iota=-0.88, Psi=-2.0, NFP=NFP
+    )
+    pitchgrid = UniformPitchAngleGrid(33)
+    speedgrid = MaxwellSpeedGrid(4)
+    Phi1 = 3e3 * (np.cos(theta) + 0.5 * np.sin(theta - NFP * zeta))
+
+    qs = np.array([sp.species.charge for sp in species2])[:, None, None, None, None]
+    Ts = np.array([sp.temperature for sp in species2])[:, None, None, None, None]
+    x = speedgrid.x[None, :, None, None, None]
+    xi = pitchgrid.xi[None, None, :, None, None]
+    shape = (len(species2), speedgrid.nx, pitchgrid.nalpha, nt, nz)
+
+    def residual(Phi1_f, Phi1_winds):
+        """Max |L f| relative to the largest term, for f = exp(-W/T) * mu."""
+        f = (
+            np.exp(-(x**2) - qs * Phi1_f / (Ts * _JOULE_PER_EV))
+            * x**2
+            * (1 - xi**2)
+            / field.Bmag
+        )
+        f = np.broadcast_to(f, shape).flatten()
+        args = (field, pitchgrid, speedgrid, species2, np.array(0.0))
+        ops = [
+            trajectories.DKETheta(*args),
+            trajectories.DKEZeta(*args),
+            trajectories.DKEPitch(*args, Phi1=Phi1_winds),
+            trajectories.DKESpeed(*args, Phi1=Phi1_winds),
+        ]
+        terms = [op.mv(f) for op in ops]
+        return np.abs(sum(terms)).max() / max(np.abs(t).max() for t in terms)
+
+    baseline = residual(np.zeros_like(Phi1), None)
+    with_Phi1 = residual(Phi1, Phi1)
+    without_Epar = residual(Phi1, None)
+    assert with_Phi1 < 1.5 * baseline
+    assert without_Epar > 1e2 * with_Phi1
+
+    # v_E . grad(rho) with Phi_1 = B has the same geometric factor as the magnetic drift
+    np.testing.assert_allclose(
+        radial_ExB_drift(field, field.Bmag),
+        -field.BxgradrhodotgradB / field.Bmag**2,
+        atol=1e-12 * np.abs(field.BxgradrhodotgradB / field.Bmag**2).max(),
+    )
 
 
 @pytest.mark.parametrize("cls", ["DKETheta", "DKEZeta", "DKEPitch", "DKESpeed"])

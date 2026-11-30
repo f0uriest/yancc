@@ -710,13 +710,47 @@ def sfincs_w_zeta(
     return w
 
 
+def parallel_acceleration(
+    field: Field,
+    species: list[LocalMaxwellian],
+    Phi1: Float[ArrayLike, "nt nz"],
+) -> Float[Array, "ns nt nz"]:
+    """Parallel acceleration -q/m b·∇Φ₁ from the variation of potential on surface.
+
+    Parameters
+    ----------
+    field : Field
+        Magnetic field information.
+    species : list[LocalMaxwellian]
+        Species being considered.
+    Phi1 : jax.Array, shape(nt, nz)
+        Variation of the electrostatic potential on the surface, in Volts.
+
+    Returns
+    -------
+    apar : jax.Array, shape(ns, nt, nz)
+        Parallel acceleration of each species, in m/s^2.
+    """
+    Phi1 = jnp.asarray(Phi1)
+    bdotgradPhi1 = (
+        field.B_sup_t * field._dfdt(Phi1) + field.B_sup_z * field._dfdz(Phi1)
+    ) / field.Bmag
+    qm = jnp.array([sp.species.charge / sp.species.mass for sp in species])
+    return -qm[:, None, None] * bdotgradPhi1
+
+
 def sfincs_w_pitch(
     field: Field,
     pitchgrid: UniformPitchAngleGrid,
     Erho: Float[Array, ""],
     v: Float[Array, "ns nx"],
+    apar: Float[Array, "ns nt nz"] | None = None,
 ) -> Float[Array, "ns nx na nt nz"]:
-    """Wind in xi/pitch direction for SFINCS DKE."""
+    """Wind in xi/pitch direction for SFINCS DKE.
+
+    ``apar`` is an optional parallel acceleration of each species in addition to the
+    mirror force, such as from ``parallel_acceleration``.
+    """
     xi = pitchgrid.xi[None, None, :, None, None]
     v = v[:, :, None, None, None]
     sina = jnp.sqrt(1 - xi**2)
@@ -724,7 +758,11 @@ def sfincs_w_pitch(
     w2 = (
         xi * (1 - xi**2) / (2 * field.Bmag**3) * (-Erho) * field.BxgradrhodotgradB
     ) / sina
-    return w1 + w2
+    w = w1 + w2
+    if apar is not None:
+        # a parallel acceleration changes xi = v||/v at the rate a|| (1 - xi^2) / v
+        w = w + apar[:, None, None] * (1 - xi**2) / sina / v
+    return w
 
 
 def sfincs_w_speed(
@@ -732,11 +770,22 @@ def sfincs_w_speed(
     pitchgrid: UniformPitchAngleGrid,
     Erho: Float[Array, ""],
     x: Float[Array, "ns nx"],
+    apar: Float[Array, "ns nt nz"] | None = None,
+    vth: Float[Array, " ns"] | None = None,
 ) -> Float[Array, "ns nx na nt nz"]:
-    """Wind in speed/x direction for SFINCS DKE."""
+    """Wind in speed/x direction for SFINCS DKE.
+
+    ``apar`` is an optional parallel acceleration of each species, such as from
+    ``parallel_acceleration``, which also needs the thermal speed ``vth`` of each
+    species to normalize the speed.
+    """
     xi = pitchgrid.xi[None, None, :, None, None]
     x = x[:, :, None, None, None]
     w = (1 + xi**2) * x / (2 * field.Bmag**3) * field.BxgradrhodotgradB * (-Erho)
+    if apar is not None:
+        assert vth is not None
+        # dv/dt = a|| xi
+        w = w + apar[:, None, None] * xi / vth[:, None, None, None, None]
     return w
 
 
@@ -1185,6 +1234,10 @@ class DKEPitch(AbstractDKEOperator):
         not fully.
     p2 : int
         Order of approximation for second derivatives.
+    gauge : bool
+        Whether to replace an equation at one point to fix the gauge freedom.
+    Phi1 : jax.Array, shape(nt, nz), optional
+        Variation of the electrostatic potential on the surface, in Volts.
     """
 
     field: Field
@@ -1192,6 +1245,7 @@ class DKEPitch(AbstractDKEOperator):
     speedgrid: _AbstractSpeedGrid
     species: list[LocalMaxwellian]
     Erho: Float[Array, ""]
+    Phi1: Float[Array, "nt nz"] | None
     p1: str = eqx.field(static=True)
     p2: int = eqx.field(static=True)
     gauge: Bool[Array, ""]
@@ -1212,6 +1266,7 @@ class DKEPitch(AbstractDKEOperator):
         p1: str = "4d",
         p2: int = 4,
         gauge: Bool[ArrayLike, ""] = False,
+        Phi1: Float[ArrayLike, "nt nz"] | None = None,
     ):
         assert pitchgrid.nalpha > fd_coeffs[1][p1].size // 2
         assert pitchgrid.nalpha > fd_coeffs[2][p2].size // 2
@@ -1220,6 +1275,7 @@ class DKEPitch(AbstractDKEOperator):
         self.speedgrid = speedgrid
         self.species = species
         self.Erho = jnp.array(Erho)
+        self.Phi1 = None if Phi1 is None else jnp.asarray(Phi1)
         self.p1 = p1
         self.p2 = p2
         self.gauge = jnp.array(gauge)
@@ -1228,8 +1284,13 @@ class DKEPitch(AbstractDKEOperator):
         self._fd = jax.jacfwd(fdfwd)(f1, p1, h=h, bc="symmetric")
         self._bd = jax.jacfwd(fdbwd)(f1, p1, h=h, bc="symmetric")
         vth = jnp.array([s.v_thermal for s in species])
+        apar = (
+            None
+            if self.Phi1 is None
+            else parallel_acceleration(field, species, self.Phi1)
+        )
         w = sfincs_w_pitch(
-            field, pitchgrid, self.Erho, speedgrid.x[None, :] * vth[:, None]
+            field, pitchgrid, self.Erho, speedgrid.x[None, :] * vth[:, None], apar
         )
         self._w = w
         # upwind sign mask, stored in the convolved-axis-last layout used in mv
@@ -1382,6 +1443,10 @@ class DKESpeed(AbstractDKEOperator):
         Species being considered
     Erho : float
         Radial electric field, Erho = -∂Φ /∂ρ, in Volts
+    gauge : bool
+        Whether to replace an equation at one point to fix the gauge freedom.
+    Phi1 : jax.Array, shape(nt, nz), optional
+        Variation of the electrostatic potential on the surface, in Volts.
     """
 
     field: Field
@@ -1389,6 +1454,7 @@ class DKESpeed(AbstractDKEOperator):
     speedgrid: _AbstractSpeedGrid
     species: list[LocalMaxwellian]
     Erho: Float[Array, ""]
+    Phi1: Float[Array, "nt nz"] | None
     gauge: Bool[Array, ""]
     _w: Float[Array, "ns nx na nt nz"]
     _scale: Float[Array, "ns nidx"]
@@ -1401,19 +1467,28 @@ class DKESpeed(AbstractDKEOperator):
         species: list[LocalMaxwellian],
         Erho: Float[ArrayLike, ""],
         gauge: Bool[ArrayLike, ""] = False,
+        Phi1: Float[ArrayLike, "nt nz"] | None = None,
     ):
         self.field = field
         self.pitchgrid = pitchgrid
         self.speedgrid = speedgrid
         self.species = species
         self.Erho = jnp.array(Erho)
+        self.Phi1 = None if Phi1 is None else jnp.asarray(Phi1)
         self.gauge = jnp.array(gauge)
         # wind and gauge scale are independent of the vector; precompute once
+        apar = (
+            None
+            if self.Phi1 is None
+            else parallel_acceleration(field, species, self.Phi1)
+        )
         w = sfincs_w_speed(
             field,
             pitchgrid,
             self.Erho,
             speedgrid.x[None, :] * jnp.ones(len(species))[:, None],
+            apar,
+            jnp.array([sp.v_thermal for sp in species]),
         )
         self._w = w
         idxx = speedgrid.gauge_idx
@@ -1453,19 +1528,12 @@ class DKESpeed(AbstractDKEOperator):
     @jax.named_scope("DKESpeed.diagonal")
     def diagonal(self) -> Float[Array, " nf"]:
         """Diagonal of the operator as a 1d array."""
-        w = sfincs_w_speed(
-            self.field,
-            self.pitchgrid,
-            self.Erho,
-            self.speedgrid.x[None, :] * jnp.ones(len(self.species))[:, None],
-        )
+        w = self._w
         df = jnp.diag(self.speedgrid.Dx_pseudospectral)[None, :, None, None, None]
         df = w * df
         idxa = self.pitchgrid.nalpha // 2
         idxx = self.speedgrid.gauge_idx
-        scale = jnp.mean(jnp.abs(w), axis=(2, 3, 4))[:, idxx] / jnp.mean(
-            self.speedgrid.wx
-        )
+        scale = self._scale
         gval = jnp.where(self.gauge, scale, df[:, idxx, idxa, 0, 0])
         df = df.at[:, idxx, idxa, 0, 0].set(
             gval, indices_are_sorted=True, unique_indices=True
@@ -1476,21 +1544,14 @@ class DKESpeed(AbstractDKEOperator):
     @jax.named_scope("DKESpeed.abs_row_sum")
     def abs_row_sum(self) -> Float[Array, " nf"]:
         """L1 norm of each row, sum_j |A_ij|, as a 1d array."""
-        w = sfincs_w_speed(
-            self.field,
-            self.pitchgrid,
-            self.Erho,
-            self.speedgrid.x[None, :] * jnp.ones(len(self.species))[:, None],
-        )
+        w = self._w
         df = jnp.abs(self.speedgrid.Dx_pseudospectral).sum(axis=1)[
             None, :, None, None, None
         ]
         df = jnp.abs(w) * df
         idxa = self.pitchgrid.nalpha // 2
         idxx = self.speedgrid.gauge_idx
-        scale = jnp.mean(jnp.abs(w), axis=(2, 3, 4))[:, idxx] / jnp.mean(
-            self.speedgrid.wx
-        )
+        scale = self._scale
         gval = jnp.where(self.gauge, jnp.abs(scale), df[:, idxx, idxa, 0, 0])
         df = df.at[:, idxx, idxa, 0, 0].set(
             gval, indices_are_sorted=True, unique_indices=True
@@ -1537,20 +1598,13 @@ class DKESpeed(AbstractDKEOperator):
             len(self.species),
             axorder,
         )
-        w = sfincs_w_speed(
-            self.field,
-            self.pitchgrid,
-            self.Erho,
-            self.speedgrid.x[None, :] * jnp.ones(len(self.species))[:, None],
-        )
+        w = self._w
         df = self.speedgrid.Dx_pseudospectral[None, :, None, None, None, :]
         w1 = w[:, :, :, :, :, None]
         df = w1 * df
         idxa = self.pitchgrid.nalpha // 2
         idxx = self.speedgrid.gauge_idx
-        scale = jnp.mean(jnp.abs(w), axis=(2, 3, 4))[:, idxx] / jnp.mean(
-            self.speedgrid.wx
-        )
+        scale = self._scale
         g0 = jnp.where(self.gauge, 0.0, df[:, idxx, idxa, 0, 0, :])
         df = df.at[:, idxx, idxa, 0, 0, :].set(
             g0, indices_are_sorted=True, unique_indices=True
@@ -1589,6 +1643,14 @@ class DKE(AbstractDKEOperator):
         Order of approximation for first derivatives.
     p2 : int
         Order of approximation for second derivatives.
+    gauge : bool
+        Whether to replace an equation at one point to fix the gauge freedom.
+    operator_weights : jax.Array, optional
+        Weights of each term of the operator.
+    coulomb_log : float, optional
+        Coulomb logarithm for the collision operator.
+    Phi1 : jax.Array, shape(nt, nz), optional
+        Variation of the electrostatic potential on the surface, in Volts.
 
     """
 
@@ -1598,6 +1660,7 @@ class DKE(AbstractDKEOperator):
     species: list[LocalMaxwellian]
     potentials: RosenbluthPotentials
     Erho: Float[Array, ""]
+    Phi1: Float[Array, "nt nz"] | None
     background: list[LocalMaxwellian]
     p1: str = eqx.field(static=True)
     p2: int = eqx.field(static=True)
@@ -1623,6 +1686,7 @@ class DKE(AbstractDKEOperator):
         gauge: Bool[ArrayLike, ""] = False,
         operator_weights: jax.Array | None = None,
         coulomb_log=None,
+        Phi1: Float[ArrayLike, "nt nz"] | None = None,
     ):
         self.field = field
         self.pitchgrid = pitchgrid
@@ -1635,6 +1699,7 @@ class DKE(AbstractDKEOperator):
             background = []
         self.background = background
         self.Erho = jnp.array(Erho)
+        self.Phi1 = None if Phi1 is None else jnp.asarray(Phi1)
         self.p1 = p1
         self.p2 = p2
         self.gauge = jnp.array(gauge)
@@ -1645,8 +1710,12 @@ class DKE(AbstractDKEOperator):
             )
         self.operator_weights = jnp.asarray(operator_weights)
 
-        self._opx = DKESpeed(field, pitchgrid, speedgrid, species, Erho, gauge)
-        self._opa = DKEPitch(field, pitchgrid, speedgrid, species, Erho, p1, p2, gauge)
+        self._opx = DKESpeed(
+            field, pitchgrid, speedgrid, species, Erho, gauge, self.Phi1
+        )
+        self._opa = DKEPitch(
+            field, pitchgrid, speedgrid, species, Erho, p1, p2, gauge, self.Phi1
+        )
         self._opt = DKETheta(field, pitchgrid, speedgrid, species, Erho, p1, p2, gauge)
         self._opz = DKEZeta(field, pitchgrid, speedgrid, species, Erho, p1, p2, gauge)
         self._C = FokkerPlanckLandau(

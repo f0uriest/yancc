@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 from scipy.constants import elementary_charge, epsilon_0, proton_mass
 
-from ._misc import _d3v, _dr, radial_magnetic_drift
+from ._misc import _d3v, _dr, radial_ExB_drift, radial_magnetic_drift
 from .field import Field
 from .species import (
     _JOULE_PER_EV,
@@ -160,8 +160,12 @@ class DKESolution(eqx.Module):
     background : list[LocalMaxwellian]
         Additional background species to include in the collision operator without
         solving for df.
+    Phi1 : jax.Array, shape (nt, nz) or None
+        Variation of the electrostatic potential on the surface imposed in the DKE,
+        in Volts, or None if the DKE was solved without it.
     f : jax.Array, shape (ns, nx, na, nt, nz)
-        Full distribution function ``F0 + f1``. Computed on access.
+        Full distribution function ``F0 * exp(-q Φ₁ / T) + f1``, with the Boltzmann
+        factor only when Phi1 is imposed. Computed on access.
     f1_krylov : tuple of jax.Array
         Distribution function and source terms as seen by the Krylov solver, as a
         tuple of ``f1`` flattened, shape (ns*nx*na*nt*nz,), and the (particle, heat)
@@ -178,6 +182,7 @@ class DKESolution(eqx.Module):
     Erho: jax.Array
     EparB: jax.Array
     background: list[LocalMaxwellian]
+    Phi1: jax.Array | None
     _particle_source: jax.Array
     _heat_source: jax.Array
 
@@ -193,6 +198,7 @@ class DKESolution(eqx.Module):
         Erho: jax.Array,
         EparB: jax.Array,
         background: list[LocalMaxwellian],
+        Phi1: jax.Array | None = None,
     ):
         ns = len(species)
         shape = (ns, speedgrid.nx, pitchgrid.nalpha, field.ntheta, field.nzeta)
@@ -228,11 +234,14 @@ class DKESolution(eqx.Module):
         self.background = background
         self.Erho = Erho
         self.EparB = EparB
+        self.Phi1 = None if Phi1 is None else jnp.asarray(Phi1)
 
     @property
     def f(self) -> jax.Array:
-        """Full distribution function ``F0 + f1``."""
-        return self.F0 + self.f1
+        """Full distribution function ``F0 * exp(-q Φ₁ / T) + f1``."""
+        if self.Phi1 is None:
+            return self.F0 + self.f1
+        return self.F0 * _boltzmann_factor(self)[:, None, None] + self.f1
 
     @property
     def f1_krylov(self) -> tuple[jax.Array, jax.Array]:
@@ -445,6 +454,43 @@ def _dke_heat_flux(sol, **kwargs):
     heat_flux = 1 / 2 * sol.f * ms * v**2 * radial_drift * d3v * dr
     heat_flux = heat_flux.sum(axis=(-4, -3, -2, -1))
     return heat_flux
+
+
+def _ExB_flux(sol, weight):
+    """Flux surface average of the velocity moment weight * f * v_E . grad(rho)."""
+    ns = len(sol.species)
+    if sol.Phi1 is None:
+        return jnp.zeros(ns)
+    vE = radial_ExB_drift(sol.field, sol.Phi1)
+    dr = _dr(sol.field)
+    dr = dr / dr.sum()
+    return (_velocity_moment(sol, sol.f, weight) * vE * dr).sum(axis=(-2, -1))
+
+
+@_register_dke_output(
+    name="<particle_flux_vE>",
+    label="\\Gamma_E = \\langle \\int d^3v f_s \\mathbf{v}_E \\cdot "
+    "\\nabla \\rho \\rangle",
+    units="m^{-3} \\cdot s^{-1}",
+    description="Particle flux for each species from the radial ExB drift in the "
+    "imposed Phi_1. Zero if the DKE was solved without Phi_1.",
+    dim=("ns",),
+)
+def _dke_particle_flux_vE(sol, **kwargs):
+    return _ExB_flux(sol, 1.0)
+
+
+@_register_dke_output(
+    name="<heat_flux_vE>",
+    label="Q_E = \\langle \\int d^3v 1/2 m v^2 f_s \\mathbf{v}_E "
+    "\\cdot \\nabla \\rho \\rangle",
+    units="kg \\cdot m^{-1} \\cdot s^{-3} = W \\cdot m^{-3}",
+    description="Heat flux for each species from the radial ExB drift in the "
+    "imposed Phi_1. Zero if the DKE was solved without Phi_1.",
+    dim=("ns",),
+)
+def _dke_heat_flux_vE(sol, **kwargs):
+    return _ExB_flux(sol, 3 / 2 * _pressure_weight(sol))
 
 
 @_register_dke_output(
@@ -701,11 +747,14 @@ def _dke_pressure(sol, **kwargs):
     name="Phi_1",
     label="\\Phi_1 = \\sum_s q_s \\delta n_s / \\sum_s (q_s^2 n_s / T_s)",
     units="V",
-    description="Variation of electrostatic potential on surface from "
+    description="Variation of electrostatic potential on surface. This is the "
+    "imposed Phi_1 if the DKE was solved with one, otherwise the estimate from "
     "quasi-neutrality, with zero flux surface average.",
     dim=("nt", "nz"),
 )
 def _dke_Phi1(sol, **kwargs):
+    if sol.Phi1 is not None:
+        return sol.Phi1
     # Quasi-neutrality with a linearized Boltzmann response to Phi_1 from every
     # species, including background species which have no kinetic perturbation.
     # The flux surface average of Phi_1 is absorbed into the equilibrium potential,

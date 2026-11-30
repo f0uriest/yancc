@@ -308,6 +308,108 @@ def test_solve_dke_ncsx_2species(idx):
     )
 
 
+@pytest.mark.parametrize("Er", [-3.0, 3.0])
+def test_solve_dke_ncsx_2species_Phi1(Er):
+    """Test the change in 2-species DKE fluxes from an imposed Phi_1 vs sfincs."""
+    if os.environ.get("CI"):
+        jax.clear_caches()
+    # same plasma as test_solve_dke_ncsx_2species, with a fixed Phi_1 included in the
+    # kinetic equation (sfincs readExternalPhi1)
+    rho = 0.5
+    nt = 16
+    nz = 30
+    na = 62
+    nx = 6
+    field = Field.from_vmec("tests/data/wout_NCSX.nc", rho, nt, nz)
+    pitchgrid = UniformPitchAngleGrid(na)
+    speedgrid = MaxwellSpeedGrid(nx)
+    species = [
+        LocalMaxwellian(
+            sp, 0.8e3, 1.5e20, -2e3 * field.a_minor, -0.4e20 * field.a_minor
+        )
+        for sp in (yancc.species.Electron, yancc.species.Hydrogen)
+    ]
+
+    path = "tests/data/20261130-01_sfincs_yancc_benchmark_NCSX_2species_Phi1.txt"
+    sfincs_raw = np.loadtxt(path)
+    keys = [
+        "FSABFlow",
+        "particleFlux_vm",
+        "particleFlux_vE",
+        "heatFlux_vm",
+        "heatFlux_vE",
+    ]
+    rows = sfincs_raw[sfincs_raw[:, 0] == Er]
+    assert rows.shape[0] == 2
+    off, on = rows[rows[:, 1] == 0][0], rows[rows[:, 1] != 0][0]
+    amp = on[1]
+    # fluxes in the file are . grad rHat, convert to . grad rN like the yancc outputs
+    scale = np.array([1.0] + [1 / field.a_minor] * 4)[:, None]
+    sfincs_off = dict(zip(keys, off[2:].reshape(len(keys), 2) * scale, strict=True))
+    sfincs_on = dict(zip(keys, on[2:].reshape(len(keys), 2) * scale, strict=True))
+
+    # sfincs uses the VMEC poloidal angle, yancc's theta is minus that
+    theta = field.theta[:, None]
+    zeta = field.zeta[None, :]
+    Phi1 = amp * (np.cos(theta) - 0.5 * np.sin(theta + field.NFP * zeta))
+
+    # sfincs normalization, Rbar = 1 m, nbar = 1e20 m^-3, Tbar = 1 keV, mbar = m_p
+    Tbar = 1e3 * _JOULE_PER_EV
+    vbar = np.sqrt(2 * Tbar / proton_mass)
+    pfac = 1 / (1e20 * vbar)
+    hfac = pfac / (vbar**2 * proton_mass)
+
+    def outputs(sol):
+        return {
+            "FSABFlow": sol.get("FSABFlow_sfincs"),
+            "particleFlux_vm": sol.get("particleFlux_vm_rN_sfincs"),
+            "particleFlux_vE": sol.get("<particle_flux_vE>") * pfac,
+            "heatFlux_vm": sol.get("heatFlux_vm_rN_sfincs"),
+            "heatFlux_vE": sol.get("<heat_flux_vE>") * hfac,
+        }
+
+    # baseline with Phi1=0 rather than None so both solves share one compilation
+    yancc_out = []
+    for P in [np.zeros_like(Phi1), Phi1]:
+        sol, info = solve_dke(
+            field,
+            pitchgrid,
+            speedgrid,
+            species,
+            Erho=Er * field.a_minor * 1000,  # Er in kV/m
+            coulomb_log=17,
+            Phi1=P,
+            verbose=2,
+            rtol=1e-6,
+            multigrid_options={"max_grids": 3, "coarse_N": 2000},
+        )
+        assert info["success"]
+        yancc_out.append(outputs(sol))
+
+    np.testing.assert_allclose(yancc_out[0]["particleFlux_vE"], 0.0, atol=0)
+    np.testing.assert_allclose(yancc_out[0]["heatFlux_vE"], 0.0, atol=0)
+    # the base Phi1=0 solution is compared to sfincs in test_solve_dke_ncsx_2species.
+    # Here compare the change from Phi1, which removes most of the resolution error
+    # shared by both solves. Where the change is small compared to the quantity itself
+    # the remaining resolution error of the base solution dominates, so atol is set
+    # by the magnitude of the quantity.
+    deltas = {}
+    for key in keys:
+        yancc_delta = np.asarray(yancc_out[1][key] - yancc_out[0][key])
+        sfincs_delta = sfincs_on[key] - sfincs_off[key]
+        mag = np.max(np.abs([sfincs_off[key], sfincs_on[key]]))
+        print(f"{key}: delta yancc={yancc_delta} sfincs={sfincs_delta}")
+        print(
+            f"{key}: |err|/|delta sfincs|={np.abs(yancc_delta / sfincs_delta - 1)}"
+            f" |err|/max|sfincs|={np.abs(yancc_delta - sfincs_delta) / mag}"
+        )
+        deltas[key] = (yancc_delta, sfincs_delta, mag)
+    for key, (yancc_delta, sfincs_delta, mag) in deltas.items():
+        np.testing.assert_allclose(
+            yancc_delta, sfincs_delta, rtol=5e-2, atol=2e-2 * mag, err_msg=key
+        )
+
+
 @pytest.mark.parametrize("idx", [0, 10, 20])
 def test_solve_dke_ncsx_1species(idx):
     """Test solving DKE vs sfincs."""
@@ -796,6 +898,16 @@ def test_solve_dke_ambipolar(field, pitchgrid, speedgrid, species2):
     with pytest.raises(ValueError):
         solve_dke_ambipolar(
             field, pitchgrid, speedgrid, species2, 1, bounds=bounds, U=jnp.zeros(1)
+        )
+    with pytest.raises(ValueError, match="Phi1"):
+        solve_dke_ambipolar(
+            field,
+            pitchgrid,
+            speedgrid,
+            species2,
+            1,
+            bounds=bounds,
+            Phi1=jnp.zeros((field.ntheta, field.nzeta)),
         )
     with pytest.raises(ValueError):
         solve_dke_ambipolar(

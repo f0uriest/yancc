@@ -27,6 +27,7 @@ from ._multigrid import (
     get_mdke_smoothers,
     get_prolongations,
     get_restrictions,
+    resample_surface_function,
 )
 from ._sharding import _validate_mesh
 from ._trajectories import DKE, MDKE
@@ -294,6 +295,9 @@ class DKEPreconditioner(MultigridOperator):
     mesh : jax.sharding.Mesh, optional
         Devices to split the preconditioner across, with axes named ``"species"``
         and/or ``"speed"``.
+    Phi1 : jax.Array, shape(nt, nz), optional
+        Variation of the electrostatic potential on the surface, in Volts, on the
+        grid of ``field``.
     """
 
     field: Field
@@ -301,6 +305,7 @@ class DKEPreconditioner(MultigridOperator):
     speedgrid: _AbstractSpeedGrid
     species: list[LocalMaxwellian]
     Erho: Float[Array, ""]
+    Phi1: Float[Array, "nt nz"] | None
     background: list[LocalMaxwellian]
     p1: str = eqx.field(static=True)
     p2: int = eqx.field(static=True)
@@ -316,6 +321,7 @@ class DKEPreconditioner(MultigridOperator):
         potentials: RosenbluthPotentials,
         verbose: bool | int = False,
         mesh: Mesh | None = None,
+        Phi1: Float[ArrayLike, "nt nz"] | None = None,
         **options,
     ):
         _validate_mesh(mesh, len(species), speedgrid.nx)
@@ -327,6 +333,7 @@ class DKEPreconditioner(MultigridOperator):
             background = []
         self.background = background
         self.Erho = jnp.asarray(Erho)
+        self.Phi1 = None if Phi1 is None else jnp.asarray(Phi1)
 
         self.p1 = options.pop("p1", DEFAULT_P1M)
         self.p2 = options.pop("p2", DEFAULT_P2M)
@@ -362,6 +369,7 @@ class DKEPreconditioner(MultigridOperator):
         fields, grids = get_fields_grids(
             field=field, pitchgrid=pitchgrid, resolutions=resolutions
         )
+        Phi1s = resample_surface_function(self.Phi1, fields)
         operators = get_dke_operators(
             fields=fields,
             pitchgrids=grids,
@@ -376,6 +384,7 @@ class DKEPreconditioner(MultigridOperator):
             operator_weights=operator_weights,
             coulomb_log=coulomb_log,
             mesh=mesh,
+            Phi1s=Phi1s,
         )
         smoothers = get_dke_smoothers(
             fields=fields,
@@ -401,6 +410,7 @@ class DKEPreconditioner(MultigridOperator):
                 else None
             ),
             mesh=mesh,
+            Phi1s=Phi1s,
         )
         # With gauge="shift" the level operators keep the null space of the DKE (a
         # density and an energy mode for each species) rather than replacing equations
