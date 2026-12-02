@@ -1,5 +1,6 @@
 """Generic-ish functions for 1D rootfinding (eg for ambipolar Er)"""
 
+import math
 from collections.abc import Callable
 from typing import Any, cast
 
@@ -505,6 +506,7 @@ def deflated_root_scalar(
     carry_state=False,
     full_output=False,
     state_filter=None,
+    final_state_filter=None,
     verbose: bool | int = False,
 ):
     """Find multiple roots x where fun(x, args) == 0.
@@ -585,7 +587,12 @@ def deflated_root_scalar(
     state_filter : callable, optional
         Function applied to the state returned by fun before it is stored in the
         output, such as to keep only the parts of a large state that are needed
-        afterwards. Default stores the whole state.
+        afterwards. One filtered state is stored for each root, so what it keeps
+        costs memory in proportion to ``num_roots``. Default stores the whole state.
+    final_state_filter : callable, optional
+        Function applied to the last state of the search before it is returned. Only
+        one copy of this state is kept, so it can retain parts too large to store for
+        every root. Defaults to ``state_filter``.
     verbose : bool, optional
         Whether to print iteration info.
 
@@ -599,7 +606,8 @@ def deflated_root_scalar(
         the state returned by fun at xk, passed through ``state_filter``. The last
         element is a tuple containing, for each search (up to ``num_roots + len(x0) +
         4 + interior_samples + best_searches``), whether the search was run, and the
-        state the next search would start from, passed through ``state_filter``. With
+        state the next search would start from, passed through ``final_state_filter``.
+        With
         ``carry_state``, that is the state returned by the last evaluation of fun.
 
     """
@@ -636,6 +644,8 @@ def deflated_root_scalar(
 
     if state_filter is None:
         state_filter = lambda state: state  # noqa: E731
+    if final_state_filter is None:
+        final_state_filter = state_filter
 
     _, aux_struct = jax.eval_shape(fun, starts[0], args)
     filtered_struct = jax.eval_shape(state_filter, aux_struct)
@@ -899,7 +909,542 @@ def deflated_root_scalar(
     )
     i, _, xs, fs, ks, auxs, *_, searched, final_state, _, _ = state
     if full_output:
-        final_state = state_filter(final_state)
+        final_state = final_state_filter(final_state)
         return xs, (i, jnp.isfinite(xs), fs, ks, auxs, (searched, final_state))
+
+    return xs
+
+
+# Settings of the AAA root finder. Positions are measured in a coordinate t in [-1, 1],
+# uniform in asinh(x / s), where s is _AAA_SCALE times the largest bound. Structure in
+# the radial current scales with its distance from Er = 0 where the ExB drift vanishes,
+# so this resolves that region finely with bounds much wider than the roots' spread.
+_AAA_SCALE = 1e-3
+# Number of points of the uniform grid in t on which the model is searched for zeros,
+# poles and dips. Its cells, 2 / (_AAA_GRID_SIZE - 1) wide, set the narrowest feature of
+# the model that can be seen.
+_AAA_GRID_SIZE = 2048
+# The fit only has to be as accurate as a converged sample is close to zero, and must
+# not follow noise below that level, so the tolerance of the fit is a multiple of ftol.
+_AAA_FIT_FACTOR = 3.0
+# A model that predicts a new sample within this relative error is considered correct.
+_AAA_MODEL_RTOL = 0.3
+# Dips of the model smaller than this fraction of the largest |f| may hide a root pair.
+_AAA_NEAR_MISS = 0.1
+# Converged samples closer than this are the same root. Distances in t are a fixed
+# fraction of the search interval in the warped coordinate, so this is a relative
+# distance in x away from x = 0 (about 1.5% of |x|) and an absolute one close to it
+# (about 1.5e-5 times the larger bound). Two roots that are closer than this, as when a
+# pair is about to merge, are not told apart.
+_AAA_ROOT_DIST = 2e-3
+# Sign changes narrower than this in t have nothing left to resolve. It is far below
+# the width that a tolerance ftol on a residual of order one can resolve, so that ftol
+# is what limits the search.
+_AAA_MIN_WIDTH = 2e-8
+# Bisection steps that locate a zero of the model within a grid cell to _AAA_MIN_WIDTH.
+_AAA_BISECTIONS = math.ceil(math.log2(2 / (_AAA_GRID_SIZE - 1) / _AAA_MIN_WIDTH))
+# Regularizes the gap score so that small |f| at the ends of a gap doesn't dominate it.
+_AAA_GAP_FLOOR = 0.1
+# A model zero with a pole closer than this is a Froissart doublet, an artifact of the
+# fit rather than a feature of the function.
+_AAA_DOUBLET_DIST = 1e-3
+# Priorities of the candidates for the next sample, highest first.
+_AAA_P_EXPLORE, _AAA_P_BRACKET, _AAA_P_ZERO, _AAA_P_DIP = 4.0, 3.0, 2.0, 1.0
+
+
+def _rational_eval(y, t, f, w, S):
+    """Barycentric rational with support t[S], values f[S], weights w[S], at y."""
+    d = y[..., None] - t
+    exact = (d == 0) & S
+    C = jnp.where(S & ~exact, 1 / jnp.where(S & ~exact, d, 1.0), 0.0)
+    num = C @ (w * f)
+    den = C @ w
+    r = num / jnp.where(den == 0, 1.0, den)
+    fe = jnp.sum(jnp.where(exact, f, 0.0), axis=-1)
+    return jnp.where(exact.any(axis=-1), fe, r)
+
+
+def _aaa_fit(t, f, valid, tol):
+    """Greedy AAA fit of the valid entries of (t, f).
+
+    Returns the support mask and the weights, which are zero off the support. Stops when
+    the error at the samples off the support is below tol, or the least squares problem
+    would no longer be overdetermined, which keeps the support to at most half the
+    samples.
+    """
+    # The fit can have poles between the samples. Excluding them, by returning the last
+    # iterate of the greedy fit without one, makes the model a worse predictor of the
+    # function, since an iterate that has no poles fits the samples less well and what
+    # the model gets wrong is then searched for in vain. The poles are dealt with where
+    # the model is used, by discarding the zeros that sit next to one.
+    dt = t[:, None] - t[None, :]
+    df = f[:, None] - f[None, :]
+    L = df / jnp.where(dt == 0, 1.0, dt)
+    mean = jnp.sum(jnp.where(valid, f, 0.0)) / jnp.maximum(valid.sum(), 1)
+
+    def cond(carry):
+        return carry[3]
+
+    def body(carry):
+        S, w, R, _ = carry
+        err = jnp.where(valid & ~S, jnp.abs(f - R), -1.0)
+        j = jnp.argmax(cast(jax.Array, err))
+        Sn = S.at[j].set(True)
+        rows = valid & ~Sn
+        accept = (err[j] > tol) & (rows.sum() >= Sn.sum())
+        A = jnp.where(rows[:, None] & Sn[None, :], L, 0.0)
+        # Columns off the support get a singular value above every one of the support
+        # block, so that the smallest singular vector lies on the support.
+        lam = jnp.linalg.norm(A) + 1.0
+        Aaug = jnp.concatenate([A, jnp.diag(jnp.where(Sn, 0.0, lam))], axis=0)
+        _, _, Vh = jnp.linalg.svd(Aaug, full_matrices=False)
+        wn = jnp.where(Sn, Vh[-1], 0.0)
+        Rn = _rational_eval(t, t, f, wn, Sn)
+        S, w, R = jax.tree.map(
+            lambda a, b: jnp.where(accept, a, b), (Sn, wn, Rn), (S, w, R)
+        )
+        return S, w, R, accept
+
+    N = t.shape[0]
+    init = (jnp.zeros(N, bool), jnp.zeros(N), jnp.full(N, mean), jnp.array(True))
+    S, w, _, _ = jax.lax.while_loop(cond, body, init)
+    return S, w
+
+
+def _model_features(tg, rg, model):
+    """Zeros and dips of a model with values rg on the uniform grid tg.
+
+    Zeros are sign changes that aren't poles, located by bisection. Dips are local
+    minima of the absolute value that don't reach zero, along with the width of the
+    pair of complex zeros they stand for.
+    """
+    fa = rg[:-1]
+    cross = rg[:-1] * rg[1:] < 0
+
+    # The zeros are located by bisection on the model rather than from the eigenvalues
+    # of the barycentric form. This stays on the accelerator for the whole search,
+    # where a nonsymmetric eigenvalue problem is solved on the host, and costs
+    # negligibly compared to one evaluation of the function being searched.
+
+    def step(_, ab):
+        a, b, fa = ab
+        m = 0.5 * (a + b)
+        fm = model(m)
+        left = fa * fm <= 0
+        return jnp.where(left, a, m), jnp.where(left, m, b), jnp.where(left, fa, fm)
+
+    a, b, _ = jax.lax.fori_loop(0, _AAA_BISECTIONS, step, (tg[:-1], tg[1:], fa))
+    z = 0.5 * (a + b)
+    # through a zero the magnitude shrinks towards the crossing, through a pole it grows
+    is_zero = cross & (
+        jnp.abs(model(z)) <= jnp.minimum(jnp.abs(rg[:-1]), jnp.abs(rg[1:]))
+    )
+    ar = jnp.abs(rg)
+    r0, r1, r2 = rg[:-2], rg[1:-1], rg[2:]
+    # A dip is a grid minimum of |r| that doesn't cross zero, which is how a pair of
+    # roots too close to separate looks to the model. The dip is located by a parabola
+    # through the minimum and its two neighbours, with vertex xd and value rd. Lowering
+    # the vertex to zero would give zeros at xd +- half, the half width of the pair the
+    # dip may hide.
+    dip = (ar[1:-1] < ar[:-2]) & (ar[1:-1] <= ar[2:]) & (r0 * r1 > 0) & (r1 * r2 > 0)
+    h = tg[1] - tg[0]
+    c2 = (r0 - 2 * r1 + r2) / h**2
+    c1 = (r2 - r0) / (2 * h)
+    off = jnp.clip(-c1 / jnp.where(c2 == 0, 1.0, c2), -h, h)
+    xd = tg[1:-1] + off
+    rd = r1 + c1 * off + 0.5 * c2 * off**2
+    half = jnp.sqrt(jnp.abs(2 * rd / jnp.where(c2 == 0, 1e-300, c2)))
+    return z, is_zero, xd, rd, half, dip
+
+
+def _aaa_candidates(t, F, valid, bad, trusted, ftol, tgrid):
+    """Fit the samples and rate every point worth sampling next.
+
+    Returns the model, the candidate points and their priorities, with zero for a
+    candidate that isn't needed.
+    """
+    nmax, ngrid = t.size, tgrid.size
+    ttol, cdist = _AAA_MIN_WIDTH, _AAA_ROOT_DIST
+    Fmax = jnp.max(jnp.where(valid, jnp.abs(F), 0.0))
+    fs = jnp.maximum(Fmax, ftol)
+    S, w = _aaa_fit(t, F / fs, valid, _AAA_FIT_FACTOR * ftol / fs)
+
+    def model(y):
+        return fs * _rational_eval(y, t, F / fs, w, S)
+
+    rg = model(tgrid)
+    z, is_zero, xd, rd, half, dip = _model_features(tgrid, rg, model)
+    # a pole is a sign change that isn't a zero, or a value well above anything sampled,
+    # which is what a complex pole close to the real axis looks like
+    polecell = (rg[:-1] * rg[1:] < 0) & ~is_zero
+    polecell |= (jnp.abs(rg[:-1]) > 2 * Fmax) | (jnp.abs(rg[1:]) > 2 * Fmax)
+    k = jnp.ceil(_AAA_DOUBLET_DIST * (ngrid - 1) / 2).astype(int)
+    count = jnp.concatenate([jnp.zeros(1, int), jnp.cumsum(polecell)])
+    i = jnp.arange(ngrid - 1)
+    near_pole = (
+        count[jnp.minimum(i + k + 1, ngrid - 1)] - count[jnp.maximum(i - k, 0)] > 0
+    )
+    is_zero = is_zero & ~near_pole
+    conv = valid & (jnp.abs(F) < ftol)
+    order = jnp.argsort(cast(jax.Array, jnp.where(valid, t, jnp.inf)))
+    ts, Fs, vs = t[order], F[order], valid[order]
+
+    def gap_at(y):
+        j = jnp.clip(jnp.searchsorted(ts, y), 1, nmax - 1)
+        return jnp.where(j < valid.sum(), ts[j] - ts[j - 1], 0.0)
+
+    a, b = ts[:-1], ts[1:]
+    fa, fb = Fs[:-1], Fs[1:]
+    pv = vs[:-1] & vs[1:]
+    # sign changes between neighboring samples, at the model's zero inside if it has one
+    brk = pv & (fa * fb < 0) & (b - a > 2 * ttol)
+    brk &= (jnp.abs(fa) >= ftol) & (jnp.abs(fb) >= ftol)
+    inside = is_zero[None, :] & (z[None, :] > a[:, None]) & (z[None, :] < b[:, None])
+    zin = z[jnp.argmax(inside, axis=1)]
+    falsi = a - fa * (b - a) / jnp.where(fb == fa, 1.0, fb - fa)
+    falsi = jnp.clip(falsi, a + 0.1 * (b - a), b - 0.1 * (b - a))
+    p_brk = jnp.where(inside.any(axis=1), zin, falsi)
+    # model zeros without a converged sample next to them
+    dz = jnp.abs(z[:, None] - t[None, :])
+    near_conv = ((dz <= cdist) & conv[None, :]).any(axis=1)
+    near_any = ((dz <= ttol) & valid[None, :]).any(axis=1)
+    zc = is_zero & ~near_conv & ~near_any
+    # Between two consecutive samples that haven't converged there must be an odd number
+    # of converged roots if their signs differ and an even number if they agree. A
+    # mismatch means a root that hasn't been found, even when every sample next to it
+    # converged onto a neighboring root, so that no sign change between neighboring
+    # samples shows it.
+    idx = jnp.arange(nmax)
+    csv = vs & (jnp.abs(Fs) < ftol)
+    ncv = vs & ~csv
+    prevc = jnp.concatenate([jnp.array([False]), csv[:-1]])
+    dprv = jnp.concatenate([jnp.array([jnp.inf]), jnp.diff(ts)])
+    G = jnp.cumsum(csv & ~(prevc & (dprv <= cdist)))
+    last_nc = jax.lax.cummax(jnp.where(ncv, idx, -1))
+    prev_nc = jnp.concatenate([jnp.array([-1]), last_nc[:-1]])
+    i0 = jnp.maximum(prev_nc, 0)
+    between = G - G[i0]
+    viol = ncv & (prev_nc >= 0) & (between > 0)
+    viol &= (Fs[i0] * Fs > 0) == (between % 2 == 1)
+    viol &= ts - ts[i0] > 2 * ttol
+    # a model zero in between that isn't a known root, otherwise the widest gap
+    inz = (is_zero & ~near_conv)[None, :]
+    inz = inz & (z[None, :] > ts[i0][:, None]) & (z[None, :] < ts[:, None])
+    gfull = jnp.concatenate([jnp.where(pv, b - a, -1.0), jnp.array([-1.0])])
+    M = (idx[None, :] >= i0[:, None]) & (idx[None, :] < idx[:, None])
+    ms = jnp.argmax(jnp.where(M, gfull[None, :], -1.0), axis=1)
+    p_par = jnp.where(
+        inz.any(axis=1),
+        z[jnp.argmax(inz, axis=1)],
+        0.5 * (ts[ms] + ts[jnp.minimum(ms + 1, nmax - 1)]),
+    )
+    # Unresolved dips that come close to zero. A dip right next to a sample is resolved
+    # whatever its curvature: a sharp dip has a tiny half width, and would otherwise be
+    # sampled again and again.
+    dsamp = jnp.min(
+        jnp.where(valid[None, :], jnp.abs(xd[:, None] - t[None, :]), jnp.inf), axis=1
+    )
+    dc = dip & (jnp.abs(rd) < _AAA_NEAR_MISS * Fmax) & (jax.vmap(gap_at)(xd) > 2 * half)
+    dc &= dsamp > cdist
+    # while the model isn't trusted, the gap most likely to hide a root is explored
+    aF = jnp.abs(Fs)
+    gaps = jnp.where(pv, b - a, 0.0)
+    score = jnp.where(
+        pv & (gaps > cdist),
+        gaps / (jnp.minimum(aF[:-1], aF[1:]) + _AAA_GAP_FLOOR * Fmax),
+        0.0,
+    )
+    best_gap = jnp.arange(nmax - 1) == jnp.argmax(score)
+    cands = jnp.concatenate([p_brk, z, xd, p_par, 0.5 * (a + b)])
+    pri = jnp.concatenate(
+        [
+            jnp.where(brk, _AAA_P_BRACKET, 0.0),
+            jnp.where(zc, _AAA_P_ZERO, 0.0),
+            jnp.where(dc, _AAA_P_DIP, 0.0),
+            jnp.where(viol, _AAA_P_BRACKET, 0.0),
+            jnp.where(~trusted & best_gap & (score > 0), _AAA_P_EXPLORE, 0.0),
+        ]
+    )
+    # a point where the function can't be evaluated would only be proposed again
+    near_bad = ((jnp.abs(cands[:, None] - t[None, :]) <= cdist) & bad[None, :]).any(1)
+    return model, cands, jnp.where(near_bad, 0.0, pri)
+
+
+@eqx.filter_jit
+def _aaa_design(n, tz, has_zero):
+    """Initial sample positions in t, n points from -1 to 1.
+
+    If has_zero, the interior point nearest tz (the position of x = 0) is moved onto it.
+    """
+    k0 = jnp.arange(n)
+    design = -jnp.cos(jnp.pi * k0 / (n - 1))
+    interior = (k0 > 0) & (k0 < n - 1)
+    jz = jnp.argmin(jnp.where(interior, jnp.abs(design - tz), jnp.inf))
+    return jnp.where(has_zero, design.at[jz].set(tz), design)
+
+
+def aaa_root_scalar(
+    fun,
+    x0,
+    num_roots,
+    bounds,
+    args=(),
+    ftol=1e-4,
+    maxevals=96,
+    batch_size=4,
+    init_points=7,
+    ntrust=2,
+    full_output=False,
+    state_filter=None,
+    final_state_filter=None,
+    verbose: bool | int = False,
+):
+    """Find multiple roots x where fun(x, args) == 0 from a rational approximation.
+
+    All the values of fun evaluated so far are fitted with an AAA rational approximant,
+    which says where to evaluate next: at sign changes, at zeros of the approximant, at
+    near misses that could hide a pair of roots, and in the widest gaps until the
+    approximant has predicted new samples correctly. No derivatives of fun are used. The
+    search stops when num_roots roots are found or nothing is left to check.
+
+    The function is assumed to be stateful, with the state returned as a second
+    output, eg
+    f, new_state = fun(x, old_state)
+
+    The state is carried from each evaluation to the next. The result can't be
+    differentiated.
+
+    Parameters
+    ----------
+    fun : callable
+        Function to find the root of. Should have a signature of the form
+        fun(x, args)- > float, aux.
+    x0 : float or array of float
+        Points to evaluate first, in addition to the initial design.
+    num_roots : int
+        Maximum number of roots to find.
+    bounds : tuple of float
+        Lower and upper bounds for the search. Must be finite.
+    args : tuple, optional
+        Initial state to pass to fun.
+    ftol : float, optional
+        Absolute stopping tolerance on f. A point is a root when abs(fun(x)) < ftol.
+        This should not be smaller than the error in the values of fun.
+    maxevals : int, optional
+        Maximum number of evaluations of fun.
+    batch_size : int, optional
+        Number of points added between successive fits.
+    init_points : int, optional
+        Number of points in the initial design.
+    ntrust : int, optional
+        Number of consecutive batches that must predict their exploratory sample
+        correctly before the gaps between samples are no longer explored.
+    full_output : bool, optional
+        If True, also return additional information about the search.
+    state_filter : callable, optional
+        Function applied to the state returned by fun before it is stored in the
+        output, such as to keep only the parts of a large state that are needed
+        afterwards. One filtered state is stored for each root, so what it keeps
+        costs memory in proportion to ``num_roots``. Default stores the whole state.
+    final_state_filter : callable, optional
+        Function applied to the last state of the search before it is returned. Only
+        one copy of this state is kept, so it can retain parts too large to store for
+        every root. Defaults to ``state_filter``.
+    verbose : bool, optional
+        Whether to print info about each evaluation.
+
+    Returns
+    -------
+    xk : jax.Array, shape (num_roots,)
+        Roots, in the order they were found. Missing roots are set to jnp.inf.
+    info : tuple
+        Only returned if full_output is True. Contains the number of evaluations, and
+        for each root the success flag, residual of fun at xk, number of evaluations
+        since the previous root, and the state returned by fun at xk, passed through
+        ``state_filter``. The last element is a tuple containing the points evaluated
+        and the values of fun there (each of size ``maxevals``, padded with inf and
+        nan), and the state returned by the last evaluation of fun, passed through
+        ``final_state_filter``.
+
+    """
+    if init_points < 3:
+        raise ValueError(f"init_points must be at least 3, got {init_points}")
+    if maxevals < init_points + jnp.size(x0):
+        raise ValueError("maxevals must cover the initial design and the guesses")
+    dtype = jnp.asarray(x0, dtype=float).dtype
+    lower = jnp.asarray(bounds[0], dtype=dtype)
+    upper = jnp.asarray(bounds[1], dtype=dtype)
+    starts = jnp.clip(jnp.atleast_1d(jnp.asarray(x0, dtype=dtype)), lower, upper)
+    cdist = _AAA_ROOT_DIST
+    if state_filter is None:
+        state_filter = lambda state: state  # noqa: E731
+    if final_state_filter is None:
+        final_state_filter = state_filter
+
+    sx = _AAA_SCALE * jnp.maximum(jnp.abs(lower), jnp.abs(upper))
+    ulo, uhi = jnp.arcsinh(lower / sx), jnp.arcsinh(upper / sx)
+    uc, uh = 0.5 * (ulo + uhi), 0.5 * (uhi - ulo)
+
+    def to_x(t):
+        return jnp.clip(sx * jnp.sinh(uc + uh * t), lower, upper)
+
+    tgrid = jnp.linspace(-1.0, 1.0, _AAA_GRID_SIZE, dtype=dtype)
+
+    # Chebyshev design in t. Roots of opposite sign straddle x = 0, where the structure
+    # is finest, so the design contains x = 0 itself, in place of the nearest interior
+    # point. Guesses come first and replace any design point they are on top of.
+    tz = -uc / uh
+    design = _aaa_design(init_points, tz, (lower < 0) & (upper > 0))
+    queued = jnp.concatenate([(jnp.arcsinh(starts / sx) - uc) / uh, design])
+    earlier = jnp.tril(jnp.ones((queued.size, queued.size), bool), -1)
+    dup = ((jnp.abs(queued[:, None] - queued[None, :]) <= cdist) & earlier).any(axis=1)
+    queued = queued[jnp.argsort(dup)]
+    nqueue = max(queued.size, batch_size)
+    tq = jnp.zeros(nqueue, dtype=dtype).at[: queued.size].set(queued)
+    kq = jnp.zeros(nqueue, dtype=dtype)
+    pq = jnp.zeros(nqueue, dtype=dtype)
+
+    def _invalid(x, n):
+        # inf has no integer representation, so integer leaves are filled with zero
+        fill = jnp.inf if jnp.issubdtype(x.dtype, jnp.inexact) else 0
+        return jnp.repeat(jnp.full_like(x, fill)[None], n, axis=0)
+
+    _, aux_struct = jax.eval_shape(fun, starts[0], args)
+    filtered_struct = jax.eval_shape(state_filter, aux_struct)
+    samples = (
+        jnp.zeros(maxevals, dtype=dtype),
+        jnp.zeros(maxevals, dtype=dtype),
+        jnp.zeros(maxevals, dtype=bool),
+        jnp.zeros(maxevals, dtype=bool),
+    )
+    roots = (
+        jnp.full(num_roots, jnp.inf, dtype=dtype),
+        jnp.full(num_roots, jnp.inf, dtype=dtype),
+        jnp.zeros(num_roots, dtype=int),
+        jax.tree.map(lambda x: _invalid(x, num_roots), filtered_struct),
+        jnp.array(0),
+        jnp.array(0),
+    )
+
+    def condfun(carry):
+        *_, n, done = carry
+        return ~done & (n < maxevals)
+
+    def refill(t, F, valid, bad, trust, gap_ok, any_gap, n):
+        # A batch adds trust if it explored and predicted every exploratory sample, and
+        # a mispredicted one resets it. Samples next to roots and dips say nothing about
+        # the model away from what is already known, so they aren't judged.
+        trust = jnp.where(gap_ok, trust + any_gap, 0)
+        model, cands, pri = _aaa_candidates(
+            t, F, valid, bad, trust >= ntrust, ftol, tgrid
+        )
+
+        def pick(i, carry):
+            key, sel_t, sel_p = carry
+            j = jnp.argmax(cast(jax.Array, key))
+            ok = jnp.isfinite(key[j])
+            tj = jnp.clip(cands[j], -1.0, 1.0)
+            sel_t = sel_t.at[i].set(tj)
+            sel_p = sel_p.at[i].set(jnp.where(ok, pri[j], 0.0))
+            # keep the batch spread out
+            key = jnp.where(ok & (jnp.abs(cands - tj) <= cdist), -jnp.inf, key)
+            return key, sel_t, sel_p
+
+        key = jnp.where(pri > 0, pri, -jnp.inf)
+        init = (key, jnp.zeros(batch_size, dtype), jnp.zeros(batch_size, dtype))
+        _, tn, pn = jax.lax.fori_loop(0, batch_size, pick, init)
+        count = (pn > 0).sum()
+        tq = jnp.zeros(nqueue, dtype=dtype).at[:batch_size].set(tn)
+        kq = jnp.zeros(nqueue, dtype=dtype).at[:batch_size].set(pn)
+        pq = jnp.zeros(nqueue, dtype=dtype).at[:batch_size].set(model(tn))
+        queue = (tq, kq, pq, jnp.array(0), jnp.minimum(count, maxevals - n))
+        return queue, trust, jnp.array(True), jnp.array(False), count == 0
+
+    def bodyfun(carry):
+        samples, queue, (trust, gap_ok, any_gap), roots, state, n, _ = carry
+        t, F, valid, bad = samples
+        tq, kq, pq, qi, ql = queue
+        xs, fs, ks, auxs, nfound, last = roots
+        tn = tq[qi]
+        x = to_x(tn)
+        f, state = fun(x, state)
+        good = jnp.isfinite(f)
+
+        converged = valid & (jnp.abs(F) < ftol)
+        new = (
+            good & (jnp.abs(f) < ftol) & ~((jnp.abs(t - tn) <= cdist) & converged).any()
+        )
+        xs = cast(jax.Array, jnp.where(new, xs.at[nfound].set(x), xs))
+        fs = cast(jax.Array, jnp.where(new, fs.at[nfound].set(f), fs))
+        ks = cast(jax.Array, jnp.where(new, ks.at[nfound].set(n + 1 - last), ks))
+        auxs = jax.tree.map(
+            lambda a, b: jnp.where(new, a.at[nfound].set(b), a),
+            auxs,
+            state_filter(state),
+        )
+        last = jnp.where(new, n + 1, last)
+        nfound = nfound + new
+
+        t = t.at[n].set(tn)
+        F = F.at[n].set(jnp.where(good, f, 0.0))
+        valid = valid.at[n].set(good)
+        bad = bad.at[n].set(~good)
+        n = n + 1
+        predicted = jnp.abs(pq[qi] - f) <= jnp.maximum(
+            _AAA_MODEL_RTOL * jnp.abs(f), ftol
+        )
+        is_gap = good & (kq[qi] == _AAA_P_EXPLORE)
+        gap_ok = gap_ok & (predicted | ~is_gap)
+        any_gap = any_gap | is_gap
+        qi = qi + 1
+        if verbose:
+            jax.debug.print(
+                "Evaluation {n:3d}: x={x: .4e}, f={f: .4e}, new root={new}",
+                n=n,
+                x=x,
+                f=f,
+                new=new,
+                ordered=True,
+            )
+
+        finished = nfound >= num_roots
+        queue = (tq, kq, pq, qi, ql)
+        # the fit doesn't touch the state of fun, so only samples pass through the cond
+        queue, trust, gap_ok, any_gap, empty = jax.lax.cond(
+            (qi >= ql) & ~finished,
+            lambda: refill(t, F, valid, bad, trust, gap_ok, any_gap, n),
+            lambda: (queue, trust, gap_ok, any_gap, jnp.array(False)),
+        )
+        done = finished | empty
+        roots = (xs, fs, ks, auxs, nfound, last)
+        return (
+            (t, F, valid, bad),
+            queue,
+            (trust, gap_ok, any_gap),
+            roots,
+            state,
+            n,
+            done,
+        )
+
+    carry = (
+        samples,
+        (tq, kq, pq, jnp.array(0), (~dup).sum()),
+        (jnp.array(0), jnp.array(True), jnp.array(False)),
+        roots,
+        args,
+        jnp.array(0),
+        jnp.array(False),
+    )
+    carry = jax.lax.while_loop(condfun, bodyfun, carry)
+    (t, F, valid, _), _, _, (xs, fs, ks, auxs, _, _), state, n, _ = carry
+    xs = eqx.internal.nondifferentiable(
+        xs, msg="Roots found with the AAA method can't be differentiated"
+    )
+    if full_output:
+        xall = jnp.where(valid, to_x(t), jnp.inf)
+        fall = jnp.where(valid, F, jnp.nan)
+        searches = ((xall, fall), final_state_filter(state))
+        return xs, (n, jnp.isfinite(xs), fs, ks, auxs, searches)
 
     return xs

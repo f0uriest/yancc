@@ -6,6 +6,7 @@ from typing import Any, Literal, cast
 
 import equinox as eqx
 import jax
+import jax.custom_batching
 import jax.numpy as jnp
 import lineax as lx
 import numpy as np
@@ -30,7 +31,7 @@ from ._preconditioner import (
     MDKEPreconditioner,
     _print_dke_resolution_summary,
 )
-from ._root import deflated_root_scalar
+from ._root import aaa_root_scalar, deflated_root_scalar
 from ._sharding import _shard_dke, _shard_state, _shard_sx, _validate_mesh
 from ._trajectories import DKE, MDKE
 from .field import _FIELD_SOURCE_NAMES, Field
@@ -48,7 +49,12 @@ def _freeze_preconditioner(M):
     krylov boundary. stop_gradient on the array leaves makes that explicit, freeing AD
     from building the (unused) factorization derivatives.
     """
-    arrays, static = eqx.partition(M, eqx.is_inexact_array)
+    return _detach(M)
+
+
+def _detach(tree):
+    """Stop gradients through the array leaves of a pytree, leaving the rest alone."""
+    arrays, static = eqx.partition(tree, eqx.is_inexact_array)
     arrays = jax.lax.stop_gradient(arrays)
     return eqx.combine(arrays, static)
 
@@ -93,7 +99,9 @@ def _build_dke_preconditioner(
     multigrid_options.setdefault("gauge", "shift")
     multigrid_options.setdefault("verbose", verbose)
     multigrid_options.setdefault("coulomb_log", coulomb_log)
-    return DKEPreconditioner(**multigrid_options, mesh=mesh)
+    # The preconditioner only affects how quickly a solve converges, not its result, so
+    # nothing is gained by differentiating the factorizations that go into it.
+    return DKEPreconditioner(**_detach(multigrid_options), mesh=mesh)
 
 
 def _make_dke_solution(
@@ -455,12 +463,8 @@ def solve_dke(  # noqa: C901
 
     if fluid_correction:
         F = FluidOperator(
-            operator,
-            species,
-            speedgrid,
-            pitchgrid,
-            field,
-            background=background,
+            *_detach((operator, species, speedgrid, pitchgrid, field)),
+            background=_detach(background),
             coulomb_log=coulomb_log,
             mesh=mesh,
         )
@@ -677,6 +681,142 @@ class _AmbipolarResidual(eqx.Module):
         return f, new_state
 
 
+def _find_ambipolar_roots(
+    residual, *, num_roots, starts, lower, upper, state0, root_finder, root_options
+):
+    """Search for roots of the ambipolar residual.
+
+    Returns the search results and the recycled subspace of the last solve.
+    """
+    Erhos, (_, success, fs, steps, states, searches) = root_finder(
+        residual,
+        starts,
+        num_roots,
+        args=state0,
+        bounds=(lower, upper),
+        full_output=True,
+        # The state holds the solution and recycled subspace, each the size of the
+        # problem, so only what is used afterwards is kept.
+        state_filter=lambda state: (state[0], state[2], state[3], state[4]),
+        final_state_filter=lambda state: (state[1], state[3]),
+        **root_options,
+    )
+    f1s, niter, nmv, res = states
+    _, (U, nmv_last) = searches
+    return (Erhos, success, fs, steps, f1s, niter, nmv, res, nmv_last), U
+
+
+def _outside_vmap(fun, tree):
+    """Call fun(tree), independently of any vmap that its inputs don't depend on.
+
+    Under vmap, the auxiliary outputs of custom_linear_solve are marked as batched
+    whether they are or not. The recycled subspace is one of them, and each solve uses
+    it from the one before, so it would make the results of a sequence of solves
+    batched as well, which is an error for anything that expects otherwise, such as
+    ``jax.jacfwd``. The inputs and outputs of fun must be pytrees of arrays, apart from
+    non-array leaves of the inputs.
+    """
+    arrays, static = eqx.partition(tree, eqx.is_array)
+
+    def run(a):
+        return fun(eqx.combine(a, static))
+
+    @jax.custom_batching.custom_vmap
+    def call(a):
+        return run(a)
+
+    @call.def_vmap
+    def call_vmap(axis_size, in_batched, a):
+        del axis_size
+        if not any(jax.tree.leaves(in_batched)):
+            out = run(a)
+            return out, jax.tree.map(lambda _: False, out)
+        axes = jax.tree.map(lambda batched: 0 if batched else None, in_batched[0])
+        out = jax.vmap(run, in_axes=(axes,))(a)
+        return out, jax.tree.map(lambda _: True, out)
+
+    return call(arrays)
+
+
+def _find_ambipolar_roots_outside_vmap(residual, **kwargs):
+    return _outside_vmap(
+        lambda tree: _find_ambipolar_roots(tree[0], **tree[1]), (residual, kwargs)
+    )
+
+
+@eqx.filter_custom_jvp
+def _ambipolar_roots(residual, **kwargs):
+    # Differentiating through the iterations of a search is expensive and depends on
+    # the path it took, whereas a root depends only on the equation it solves. The
+    # derivative is therefore given by the implicit function theorem in the rule below,
+    # and inputs that aren't the residual must not carry tangents. The recycled subspace
+    # is also returned, as it is needed to compute the derivative.
+    return _find_ambipolar_roots_outside_vmap(residual, **kwargs)
+
+
+@_ambipolar_roots.def_jvp
+def _ambipolar_roots_jvp(primals, tangents, **kwargs):
+    (residual,), (tresidual,) = primals, tangents
+    # Going through the differentiated function rather than the search, so that when
+    # this rule is itself differentiated for higher derivatives, the root it starts
+    # from is differentiated by this rule as well. The recycled subspace and the warm
+    # start only affect how quickly the solves below converge, so they have no tangents.
+    out, U = _ambipolar_roots(residual, **kwargs)
+    U = jax.lax.stop_gradient(U)
+    Erhos, success, fs, steps, f1s, niter, nmv, res, nmv_last = out
+    scale = kwargs["state0"][5]
+    # only what is actually being differentiated gets a tangent, which lets the
+    # solves below skip derivatives of the operators that don't depend on it
+    mask = jax.tree.map(lambda t: t is not None, tresidual, is_leaf=lambda t: t is None)
+    diff, rest = eqx.partition(residual, mask)
+
+    def tangent_at_root(Erho, f1):
+        # With no previous residual the DKE is solved to its tightest tolerance. The
+        # solution is already converged, so this only sets the accuracy of the tangents.
+        state = (
+            f1,
+            U,
+            jnp.array(0),
+            jnp.array(0),
+            jnp.array(jnp.nan),
+            scale,
+            jnp.array(0.0),
+        )
+
+        def current(E, d):
+            f, new_state = eqx.combine(d, rest)(E, state)
+            return f, new_state[0]
+
+        # dE/dp = -(dJ/dp) / (dJ/dE) at J(E(p), p) = 0, and the solution moves with E
+        # as well as with p. Everything that depends only on the root is computed once
+        # per root however many directions are being differentiated.
+        _, linear = jax.linearize(current, Erho, diff)
+        zeros = jax.tree.map(jnp.zeros_like, diff)
+        dJdE, df_dE = linear(jnp.ones_like(Erho), zeros)
+        dJdp, df_dp = linear(jnp.zeros_like(Erho), tresidual)
+        dE = -dJdp / dJdE
+        return dE, jax.tree.map(lambda a, b: a + dE * b, df_dp, df_dE)
+
+    # Reverse mode transposes this rule, which can't be done for control flow operations
+    # that take the tangents as inputs, so this is a Python loop. Roots that weren't
+    # found have no finite value to evaluate at, so an arbitrary point is used instead
+    # and its tangents discarded.
+    midpoint = (kwargs["lower"] + kwargs["upper"]) / 2
+    dErhos, df1s = [], []
+    for j in range(success.size):
+        ok = success[j]
+        f1 = jax.lax.stop_gradient(
+            jax.tree.map(lambda x: jnp.where(ok, x[j], 0.0), f1s)
+        )
+        dE, df1 = tangent_at_root(jnp.where(ok, Erhos[j], midpoint), f1)
+        dErhos.append(jnp.where(ok, dE, 0.0))
+        df1s.append(jax.tree.map(lambda x: jnp.where(ok, x, 0.0), df1))
+    dErhos = jnp.stack(dErhos)
+    df1s = jax.tree.map(lambda *x: jnp.stack(x), *df1s)
+    t_out = (dErhos, None, None, None, df1s, None, None, None, None)
+    return (out, U), (t_out, jax.tree.map(lambda _: None, U))
+
+
 def solve_dke_ambipolar(  # noqa: C901
     field: Field,
     pitchgrid: UniformPitchAngleGrid,
@@ -701,7 +841,9 @@ def solve_dke_ambipolar(  # noqa: C901
     """Find ambipolar radial electric fields and the corresponding DKE solutions.
 
     Searches for values of Erho = -∂Φ/∂ρ where the radial current J_ρ = Σ_s q_s Γ_s
-    vanishes, using a Newton type method with deflation to find multiple roots.
+    vanishes, using either a Newton type method with deflation or a rational
+    approximation of J_ρ to find multiple roots. The roots and solutions can be
+    differentiated with respect to the inputs in forward and reverse mode.
 
     Parameters
     ----------
@@ -762,14 +904,16 @@ def solve_dke_ambipolar(  # noqa: C901
         then measured relative to the rescaled value.
     adaptive_rtol : bool, optional
         Whether to solve the DKE more loosely while the radial current is far from
-        zero, tightening to ``rtol`` as a root is approached.
+        zero, tightening to ``rtol`` as a root is approached. Not used by the
+        ``"aaa"`` root finding method, which solves every point to ``rtol``.
     root_options : dict, optional
         Optional parameters to control the root finding, such as ``ftol`` (stopping
         tolerance on the normalized radial current, default ``1e-4``),
         ``xrtol``/``xatol`` (stopping tolerance on the step in Erho, ``xatol`` in
         Volts), ``maxiter`` (maximum iterations per search) and ``method``
-        (``"secant"`` or ``"newton"``). See the Advanced Tuning page of the
-        documentation for the full list; the defaults suit most cases.
+        (``"secant"``, ``"newton"``, ``"aaa"`` or ``"auto"``, the default). See the
+        Advanced Tuning page of the documentation for the full list; the defaults suit
+        most cases.
     mesh : jax.sharding.Mesh, optional
         Devices to split each DKE solve across, as in ``solve_dke``.
     **options : dict, optional
@@ -790,7 +934,8 @@ def solve_dke_ambipolar(  # noqa: C901
 
           - "success": whether the root was found.
           - "residual": normalized radial current at the root.
-          - "newton_steps": number of iterations of the search that found the root.
+          - "newton_steps": number of iterations of the search that found the root,
+            or with the ``"aaa"`` method, the number of solves since the previous root.
           - "niter": number of Krylov restarts since the previous root was found.
           - "nmv": number of matrix-vector products since the previous root was found.
           - "res": relative Krylov residual of the solve at the root.
@@ -818,6 +963,11 @@ def solve_dke_ambipolar(  # noqa: C901
     ]:
         if key in root_options:
             raise ValueError(f"root_options does not accept option '{key}'")
+    if root_options.setdefault("method", "auto") == "auto":
+        root_options["method"] = "secant" if num_roots == 1 else "aaa"
+    use_aaa = root_options.get("method") == "aaa"
+    if use_aaa:
+        del root_options["method"]
     if background is None:
         background = []
     _validate_mesh(mesh, len(species), speedgrid.nx)
@@ -926,7 +1076,10 @@ def solve_dke_ambipolar(  # noqa: C901
         rtol=jnp.asarray(rtol),
         verbose=int(verbose),
         throw=throw,
-        adaptive_rtol=adaptive_rtol,
+        # The rational fit needs all its samples to the same accuracy, and the previous
+        # sample says nothing about the size of the current at the next, which can be
+        # anywhere in the bounds.
+        adaptive_rtol=adaptive_rtol and not use_aaa,
         mesh=mesh,
     )
 
@@ -941,12 +1094,16 @@ def solve_dke_ambipolar(  # noqa: C901
         # computed before the search rather than taken from wherever it first
         # evaluates. That solve also warm starts the search, which would otherwise
         # start from zero, so it is not simply an extra cost.
-        sol0, info0 = residual.solve(
-            x0, f10, U0, jnp.asarray(rtol), max(int(verbose) - 1, 0)
+        def initial_solve(inputs):
+            res, E = inputs
+            sol, info = res.solve(E, f10, U0, res.rtol, max(int(verbose) - 1, 0))
+            qs = jnp.array([sp.species.charge for sp in res.species])
+            scale = jnp.abs(qs * sol.get("<particle_flux>")).sum()
+            return scale, sol.f1_krylov, info["U"], info["nmv"]
+
+        scale0, f10, U0, nmv0 = _outside_vmap(
+            initial_solve, (_detach(residual), jax.lax.stop_gradient(x0))
         )
-        qs = jnp.array([sp.species.charge for sp in species])
-        scale0 = jnp.abs(qs * sol0.get("<particle_flux>")).sum()
-        f10, U0, nmv0 = sol0.f1_krylov, info0["U"], info0["nmv"]
     state0 = (
         f10,
         U0,
@@ -957,22 +1114,19 @@ def solve_dke_ambipolar(  # noqa: C901
         jnp.array(jnp.inf),
     )
 
-    Erhos, (_, success, fs, newton_steps, states, searches) = deflated_root_scalar(
+    if not use_aaa:
+        root_options["carry_state"] = True
+    out, _ = _ambipolar_roots(
         residual,
-        starts,
-        num_roots,
-        args=state0,
-        bounds=(lower, upper),
-        carry_state=True,
-        full_output=True,
-        # The state holds the solution and recycled subspace, each the size of the
-        # problem, so only what is used below is kept.
-        state_filter=lambda state: (state[0], state[2], state[3], state[4]),
-        verbose=verbose,
-        **root_options,
+        num_roots=num_roots,
+        starts=jax.lax.stop_gradient(starts),
+        lower=jax.lax.stop_gradient(lower),
+        upper=jax.lax.stop_gradient(upper),
+        state0=_detach(state0),
+        root_finder=aaa_root_scalar if use_aaa else deflated_root_scalar,
+        root_options={**root_options, "verbose": verbose},
     )
-    f1s, niter, nmv, res = states
-    _, (_, _, nmv_last, _) = searches
+    Erhos, success, fs, newton_steps, f1s, niter, nmv, res, nmv_last = out
 
     sols = []
     for j in range(num_roots):

@@ -4,6 +4,12 @@ Changelog
 v0.0.4
 ------
 ### New features
+- ``solve_dke_ambipolar`` has a new root finding method,
+  ``root_options={"method": "aaa"}``, which searches using a rational approximation of
+  the radial current instead of deflation. The new default, ``"method": "auto"``, uses
+  it when more than one root is requested, and the secant method otherwise.
+- The roots and solutions returned by ``solve_dke_ambipolar`` can now be differentiated
+  in forward and reverse mode, for every root finding method.
 - New ``Field.from_gvec`` constructor to load a flux surface from a GVEC equilibrium,
   given either a ``gvec.State`` or a GVEC run directory.
 

@@ -835,7 +835,7 @@ def test_solve_dke_ambipolar(field, pitchgrid, speedgrid, species2):
         bounds=bounds,
         reuse_preconditioner=True,
         verbose=1,
-        root_options={"max_stall": 5},
+        root_options={"method": "secant", "max_stall": 5},
     )
     assert info["success"][0]
     assert not info["success"][1]
@@ -865,6 +865,125 @@ def test_solve_dke_ambipolar(field, pitchgrid, speedgrid, species2):
     np.testing.assert_allclose(
         sols[0].get("<particle_flux>"), sol.get("<particle_flux>"), rtol=2e-4
     )
+
+    # the rational approximation finds the same root
+    Erho_aaa, sols_aaa, info_aaa = solve_dke_ambipolar(
+        field,
+        pitchgrid,
+        speedgrid,
+        species2,
+        2,
+        bounds=bounds,
+        reuse_preconditioner=True,
+        root_options={"method": "aaa"},
+    )
+    assert info_aaa["success"][0]
+    assert not info_aaa["success"][1]
+    assert np.isinf(Erho_aaa[1])
+    currents = qs * sols_aaa[0].get("<particle_flux>")
+    np.testing.assert_allclose(
+        currents.sum() / info_aaa["scale"], info_aaa["residual"][0], rtol=1e-8
+    )
+    assert abs(currents.sum()) < 1e-4 * info_aaa["scale"]
+    np.testing.assert_allclose(Erho_aaa[0], Erho[0], rtol=1e-2)
+    assert 0 < info_aaa["nmv"].sum() <= info_aaa["nmv_total"]
+
+
+def test_solve_dke_ambipolar_auto_method(field, pitchgrid, speedgrid, species2):
+    """The default automatic method picks the finder from the number of roots requested.
+
+    Options that only one finder accepts show which one was called, and are rejected
+    before any solve is done.
+    """
+    for num_roots, option in [(1, {"maxevals": 5}), (2, {"max_stall": 5})]:
+        with pytest.raises(TypeError, match=next(iter(option))):
+            solve_dke_ambipolar(
+                field,
+                pitchgrid,
+                speedgrid,
+                species2,
+                num_roots,
+                scale=1.0,
+                root_options=option,
+            )
+
+
+def _ambipolar_root_and_flux(field, pitchgrid, speedgrid):
+    """Function of ln T0 (ion temperature scale) and root finding method, returning the
+    ambipolar Erho and ion particle flux there, for a single root with tight tolerances.
+    """
+
+    def species(lnT):
+        T0 = 6.60e4 * jnp.exp(lnT)
+        return [
+            yancc.species.GlobalMaxwellian(
+                yancc.species.Hydrogen,
+                lambda x: T0 * (1 - x**2),
+                lambda x: 5e19 * (1 - x**4),
+            ).localize(0.5),
+            yancc.species.GlobalMaxwellian(
+                yancc.species.Electron,
+                lambda x: 2.00e4 * (1 - x**2),
+                lambda x: 5e19 * (1 - x**4),
+            ).localize(0.5),
+        ]
+
+    Escale = float(field.a_minor * species(0.0)[0].v_thermal * field.Bmag_fsa)
+
+    def foo(lnT, method):
+        Erho, sols, _ = solve_dke_ambipolar(
+            field,
+            pitchgrid,
+            speedgrid,
+            species(lnT),
+            1,
+            bounds=(-4e-2 * Escale, -2e-2 * Escale),
+            root_options={"method": method, "ftol": 1e-7},
+            rtol=1e-9,
+            maxiter=40,
+        )
+        return jnp.stack([Erho[0], sols[0].get("<particle_flux>")[0]])
+
+    return foo
+
+
+def test_solve_dke_ambipolar_derivatives(field, pitchgrid, speedgrid):
+    """Roots and fluxes differentiate correctly in forward and reverse mode.
+
+    Finite differences are of the converged search, so they check that the derivatives
+    of the root and the solution at it include how the root moves. The derivatives
+    don't depend on how the root was found, so each search method is only run in one
+    mode, covering both modes and both types of search.
+    """
+    if os.environ.get("CI"):
+        jax.clear_caches()
+    foo = _ambipolar_root_and_flux(field, pitchgrid, speedgrid)
+    h = 1e-3
+    x = jnp.array(0.0)
+    Jfd = (foo(x + h, "aaa") - foo(x - h, "aaa")) / (2 * h)
+    Jf = jax.jacfwd(foo)(x, "aaa")
+    Jr = jax.jacrev(foo)(x, "secant")
+    np.testing.assert_allclose(Jf, Jfd, rtol=2e-3)
+    np.testing.assert_allclose(Jr, Jf, rtol=1e-4)
+
+
+def test_solve_dke_ambipolar_second_derivatives(field, pitchgrid, speedgrid):
+    """Forward over reverse second derivatives of the root and flux, for both finders.
+
+    The reference is a finite difference of the reverse mode first derivative, which
+    is limited by the step to a few parts in a thousand. The two finders find the same
+    root, so their second derivatives must agree much more closely than that.
+    """
+    if os.environ.get("CI"):
+        jax.clear_caches()
+    foo = _ambipolar_root_and_flux(field, pitchgrid, speedgrid)
+    x = jnp.array(0.0)
+    h = 1e-2
+    first = jax.jacrev(foo)
+    Hfd = (first(x + h, "aaa") - first(x - h, "aaa")) / (2 * h)
+    H = {method: jax.jacfwd(jax.jacrev(foo))(x, method) for method in ("aaa", "secant")}
+    np.testing.assert_allclose(H["aaa"], Hfd, rtol=1e-2)
+    np.testing.assert_allclose(H["secant"], H["aaa"], rtol=1e-4)
 
 
 def test_solve_dke_coulomb_log_override(field, pitchgrid, speedgrid):

@@ -937,7 +937,12 @@ def gcrotmk(
     x, (j_outer, nmv, res, success, C, U) = cast(
         Any,
         jax.lax.custom_linear_solve(
-            A.mv, b, _solve, _transpose_solve, symmetric=False, has_aux=True
+            A.mv,
+            _couple_leaves(b),
+            _solve,
+            _transpose_solve,
+            symmetric=False,
+            has_aux=True,
         ),
     )
     return _couple_leaves(x), j_outer, nmv, res, success, C, U
@@ -948,7 +953,8 @@ def _tsqr_blocks(n: int, k: int) -> int:
     # Block boundaries line up with an even split of the rows across devices when the
     # device count divides the number of blocks. Device counts are usually products
     # of small primes, so use the part of n made of those.
-    # TODO: can we just use the actual shard sizes here?
+    # The layout of a sharded array is chosen by the compiler and isn't known while
+    # tracing, so the number of devices can't be read off the array.
     nb = math.gcd(n, 2**10 * 3**3 * 5**2 * 7**2)
     # every block needs at least k rows for its R factor to be square
     while nb > 1 and n // nb < k:

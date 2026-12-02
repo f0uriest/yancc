@@ -311,6 +311,10 @@ The search itself is controlled by the following kwargs:
 Root finding options
 --------------------
 
+By default, a search for a single root uses the method below, and a search for several
+roots uses a rational approximation, described at the end of this section. The method
+can be chosen with the ``method`` option.
+
 Roots are found one at a time by a Newton type iteration, using deflation to avoid
 converging again to roots already found. The first searches start from the guesses in
 ``Erho0``. Afterwards, the points already evaluated are used to look for sign changes
@@ -340,14 +344,16 @@ is exhausted. Pass options as a dict via the ``root_options`` argument:
    Maximum number of iterations per search. Each iteration costs at least one DKE
    solve.
 
-``method`` *("secant" or "newton", default "secant")*
-   How the derivative of the radial current with respect to ``Erho`` is found.
-   ``"newton"`` differentiates the DKE solve at every iteration, which costs roughly
-   another solve. ``"secant"`` estimates the derivative from the last two iterations
-   while the search is making progress, and only differentiates otherwise. It usually
-   needs a similar number of iterations for a much smaller cost, but is less reliable
-   at finding roots that are close together; try ``"newton"`` if a pair of close roots
-   is being missed.
+``method`` *("secant", "newton", "aaa" or "auto", default "auto")*
+   How the roots are searched for. ``"newton"`` and ``"secant"`` differ in how the
+   derivative of the radial current with respect to ``Erho`` is found. ``"newton"``
+   differentiates the DKE solve at every iteration, which costs roughly another solve.
+   ``"secant"`` estimates the derivative from the last two iterations while the search
+   is making progress, and only differentiates otherwise. It usually needs a similar
+   number of iterations for a much smaller cost, but is less reliable at finding roots
+   that are close together; try ``"newton"`` if a pair of close roots is being missed.
+   ``"aaa"`` uses a rational approximation instead of deflation, see below. ``"auto"``
+   uses ``"secant"`` when ``num_roots`` is 1 and ``"aaa"`` otherwise.
 
 ``max_stall`` *(int, default 3)*
    A search is abandoned once this many consecutive iterations fail to reduce the
@@ -379,6 +385,36 @@ A search that does not find a new root still costs DKE solves, so when fewer tha
 returns. Setting ``num_roots`` to the number of roots you expect, and narrowing
 ``bounds`` when you know where they are, is the most effective way to keep the cost
 down.
+
+Rational approximation
+^^^^^^^^^^^^^^^^^^^^^^
+
+With ``"method": "aaa"``, all the values of the radial current computed so far are fitted
+with a rational function, which is then used to decide where to solve next: at sign
+changes, at zeros of the fit, at near misses that could hide a pair of roots, and in the
+widest unexplored intervals until the fit has predicted new solves correctly. All the
+solves contribute to the search for every root and no derivatives are needed, so this is
+best suited to looking for several roots or checking how many there are. When a single
+root is enough, ``"secant"`` or ``"newton"`` usually needs fewer solves.
+
+Every solve is done to ``rtol``, regardless of ``adaptive_rtol``. The options above other
+than ``ftol`` don't apply; instead:
+
+``maxevals`` *(int, default 96)*
+   Maximum number of DKE solves.
+
+``batch_size`` *(int, default 4)*
+   Number of solves between successive fits.
+
+``init_points`` *(int, default 7)*
+   Number of solves in the initial design, spread over ``bounds`` on a scale that is
+   logarithmic in ``|Erho|`` and including ``Erho = 0`` if it is within the bounds.
+   ``Erho0`` is solved for first, in addition to these.
+
+``ntrust`` *(int, default 2)*
+   Number of consecutive batches whose exploratory solve must agree with the fit before
+   the unexplored intervals are considered resolved. Larger values are more thorough,
+   at the cost of more solves.
 
 Diagnosing convergence problems
 ===============================
