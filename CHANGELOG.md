@@ -20,6 +20,13 @@ Unreleased
   other options. Meant for scans and databases on a GPU; see "Many cases at once" in
   the performance guide and ``examples/tokamak_database.py``.
 
+- ``axisymmetric_options={"blocks": True}`` (the default on a GPU) makes the direct
+  solves of the preconditioner for axisymmetric fields products of dense blocks: the
+  coarse level is a chain of blocks of poloidal points with a step of iterative
+  refinement instead of one dense matrix, and the plane solves use explicit inverses.
+  Same preconditioner up to rounding, about three times the throughput of batches at
+  high resolution on a GPU.
+
 - Toroidal rotation of the plasma in axisymmetric fields, at speeds up to the order of
   the ion thermal speed: ``solve_dke(..., preconditioner="axisymmetric",
   rotation=yancc.Rotation(omega, domega_drho))``. The DKE is solved in the rotating

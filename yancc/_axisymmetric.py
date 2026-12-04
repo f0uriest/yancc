@@ -57,8 +57,10 @@ class _PitchThetaSolver(eqx.Module):
     factors: tuple
     groups: tuple = eqx.field(static=True)
     shape: tuple = eqx.field(static=True)
+    inverses: bool = eqx.field(static=True)
 
-    def __init__(self, A: DKE):
+    def __init__(self, A: DKE, inverses: bool = False):
+        self.inverses = inverses
         ns, nx = len(A.species), A.speedgrid.nx
         na, nt, nz = A.pitchgrid.nalpha, A.field.ntheta, A.field.nzeta
         assert nz == 1
@@ -108,9 +110,52 @@ class _PitchThetaSolver(eqx.Module):
                 coupling(T, P, 0), coupling(T, P, -1), coupling(T, P, 1)
             )
 
-        self.factors = jax.vmap(factor)(
+        def side(P, offset):
+            """(m, nt, g, g) coupling of group k + offset into group k.
+
+            The blocks off the diagonal are diagonal in theta: only the pitch
+            operators couple neighbouring groups.
+            """
+            rows, cols = idx, np.roll(idx, -offset, axis=0)
+            both = valid[:, :, None] & jnp.roll(valid, -offset, axis=0)[:, None, :]
+            blk = P[:, rows[:, :, None], cols[:, None, :]]  # (nt, m, g, g)
+            blk = jnp.where(both[None], blk, 0.0).transpose(1, 0, 2, 3)
+            edge = 0 if offset < 0 else m - 1
+            return blk.at[edge].set(0.0)
+
+        def factor_inverses(T, P):
+            """Explicit inverses of the pivot blocks, for solves by products only."""
+            b = g * nt
+            D, Lp, Up = coupling(T, P, 0), side(P, -1), side(P, 1)
+            # row equilibration, rows ordered (pitch node of the group, theta)
+            big = jnp.maximum(
+                jnp.max(jnp.abs(Lp), axis=-1), jnp.max(jnp.abs(Up), axis=-1)
+            ).transpose(0, 2, 1)
+            rowmax = jnp.maximum(jnp.max(jnp.abs(D), axis=-1), big.reshape(m, b))
+            s = jnp.where(rowmax == 0, 1.0, 1.0 / rowmax)
+            D = D * s[..., None]
+            sp = s.reshape(m, g, nt).transpose(0, 2, 1)[..., None]
+            Lp, Up = Lp * sp, Up * sp
+
+            def eliminate(c_prev, xs):
+                d, lp, up = xs
+                lc = jnp.einsum("tij,jtn->itn", lp, c_prev.reshape(g, nt, b))
+                inv = jnp.linalg.inv(d - lc.reshape(b, b))
+                c = jnp.einsum("nju,uji->niu", inv.reshape(b, g, nt), up)
+                c = c.reshape(b, b)
+                return c, (inv, c)
+
+            _, (inv, C) = jax.lax.scan(
+                eliminate, jnp.zeros((b, b), D.dtype), (D, Lp, Up)
+            )
+            return inv, Lp, C, s
+
+        self.factors = jax.vmap(factor_inverses if inverses else factor)(
             T.reshape(ns * nx, na, nt, nt), P.reshape(ns * nx, nt, na, na)
         )
+
+    def _solve_inverses(self, factors, r):
+        return _solve_inverses_impl(factors, r, len(self.groups[0]), self.shape[3])
 
     def solve(self, f):
         """Solve the plane problems for a right hand side of the size of f."""
@@ -119,9 +164,31 @@ class _PitchThetaSolver(eqx.Module):
         m, g = groups.shape
         r = f.reshape(ns * nx, na, nt)[:, np.maximum(groups, 0)]  # (ns nx, m, g, nt)
         r = jnp.where(jnp.asarray(groups >= 0)[:, :, None], r, 0.0)
-        x = jax.vmap(block_tridiag_solve)(self.factors, r.reshape(ns * nx, m, g * nt))
+        r = r.reshape(ns * nx, m, g * nt)
+        if self.inverses:
+            x = jax.vmap(self._solve_inverses)(self.factors, r)
+        else:
+            x = jax.vmap(block_tridiag_solve)(self.factors, r)
         x = x.reshape(ns * nx, m * g, nt)[:, np.flatnonzero(groups.reshape(-1) >= 0)]
         return x.reshape(f.shape)
+
+
+def _solve_inverses_impl(factors, r, g, nt):
+    """Forward and backward sweeps of one plane with the inverses of its pivots."""
+    inv, Lp, C, s = factors
+    m = r.shape[0]
+    r = s * r
+
+    def lower(i, y):
+        return jnp.einsum("tij,jt->it", Lp[i], y.reshape(g, nt)).reshape(-1)
+
+    ys = [inv[0] @ r[0]]
+    for i in range(1, m):
+        ys.append(inv[i] @ (r[i] - lower(i, ys[-1])))
+    xs = [ys[-1]]
+    for i in range(m - 2, -1, -1):
+        xs.append(ys[i] - C[i] @ xs[-1])
+    return jnp.stack(xs[::-1])
 
 
 class AxisymmetricPreconditioner(lx.AbstractLinearOperator):
@@ -143,6 +210,12 @@ class AxisymmetricPreconditioner(lx.AbstractLinearOperator):
         Number of Legendre modes in the coarse level. At least 3 are needed: streaming
         and the mirror force leave a parallel flow undetermined until the l=2 mode,
         which carries the viscosity, is kept.
+    blocks : bool
+        Direct solves made of products of dense blocks only, for GPUs: the coarse
+        level is factored as a chain of blocks of poloidal points, with a step of
+        iterative refinement, instead of as one dense matrix, and the plane solves
+        use explicit inverses of their pivot blocks. Same preconditioner up to
+        rounding.
     """
 
     operator: BorderedOperator
@@ -150,7 +223,9 @@ class AxisymmetricPreconditioner(lx.AbstractLinearOperator):
     planes: _PitchThetaSolver
     moments: int = eqx.field(static=True)
 
-    def __init__(self, operator: BorderedOperator, moments: int = 4):
+    def __init__(
+        self, operator: BorderedOperator, moments: int = 4, blocks: bool = False
+    ):
         A = operator.A
         assert isinstance(A, DKE)
         if A.field.nzeta != 1:
@@ -171,8 +246,9 @@ class AxisymmetricPreconditioner(lx.AbstractLinearOperator):
             weights=jnp.ones(len(A.species)),
             basis=_moment_basis(A, moments),
             pins=(0, moments),
+            theta_blocks=blocks,
         )
-        self.planes = _PitchThetaSolver(A)
+        self.planes = _PitchThetaSolver(A, inverses=blocks)
 
     def mv(self, vector):
         """Matrix vector product."""

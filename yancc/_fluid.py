@@ -9,6 +9,8 @@ import numpy as np
 from ._finite_diff import fd_coeffs
 from ._linalg import (
     TransposedLinearOperator,
+    _block_inverse_factor,
+    _block_inverse_solve,
     _bordered_as_matrix,
     _ruiz_scale,
     block_tridiag_periodic_factor,
@@ -151,6 +153,38 @@ def _plane_groups(nz, bw):
     return groups
 
 
+def _theta_layout(nt, h):
+    """Chain of poloidal blocks for a periodic stencil of half width ``h``.
+
+    Returns ``(K, p, tail)``: ``K`` blocks of ``p = h`` consecutive points, which
+    couple to their neighbours only, and the last ``tail >= h`` points, which also
+    couple to the first block around the torus and are solved for through a Schur
+    complement. None if the grid is too small for at least 2 blocks.
+    """
+    p = max(h, 1)
+    tail = p + (nt - p) % p
+    K = (nt - tail) // p
+    return (K, p, tail) if K >= 2 else None
+
+
+def _ruiz_scale_band(P, cols, iters=5):
+    """Row and column equilibration of a periodic block banded matrix.
+
+    ``P[t, o]`` is the dense block coupling point ``cols[t, o]`` into point ``t``.
+    Returns ``(r, c)``, both ``(nt, b)``, as _ruiz_scale does for a dense matrix.
+    """
+    nt, _, b, _ = P.shape
+    r = c = jnp.ones((nt, b), dtype=P.dtype)
+    absP = jnp.abs(P)
+    for _ in range(iters):
+        S = r[:, None, :, None] * absP * c[cols][:, :, None, :]
+        rmax = S.max(axis=(1, 3))
+        cmax = jnp.zeros((nt, b), dtype=P.dtype).at[cols].max(S.max(axis=2))
+        r = r * jnp.where(rmax > 0, 1 / jnp.sqrt(rmax), 1.0)
+        c = c * jnp.where(cmax > 0, 1 / jnp.sqrt(cmax), 1.0)
+    return r, c
+
+
 class _FluidSolver(eqx.Module):
     """Solver for the Galerkin projection of the bordered DKE onto the fluid space.
 
@@ -178,6 +212,7 @@ class _FluidSolver(eqx.Module):
     shape: tuple = eqx.field(static=True)
     nborder: int = eqx.field(static=True)
     dense: bool = eqx.field(static=True)
+    theta: tuple | None = eqx.field(static=True)
 
     def __init__(
         self,
@@ -191,6 +226,7 @@ class _FluidSolver(eqx.Module):
         mesh=None,
         basis=None,
         pins=(0, 1),
+        theta_blocks=False,
     ):
         ns, nx = len(species), speedgrid.nx
         na, nt, nz = pitchgrid.nalpha, field.ntheta, field.nzeta
@@ -218,69 +254,135 @@ class _FluidSolver(eqx.Module):
             Kloc, Kt, Kz = _replicate((Kloc, Kt, Kz), mesh)
 
         bw = _stencil_halfwidth(A)
-        groups = _plane_groups(nz, bw if nz > 1 else 1)
-        self.groups = tuple(map(tuple, groups.tolist()))
-        self.dense = groups.shape[0] == 1
-        m, g = groups.shape
-        b0 = ns * nb * nt
-        eye_s, eye_t = jnp.eye(ns), jnp.eye(nt)
-
-        # in plane blocks (z, s', i', t, s, i, t'), without the zeta term
-        Dp = jnp.einsum("sipjtz,tu->zpjtsiu", Kloc, eye_t) + jnp.einsum(
-            "sjizth,sp->zpjtsih", Kt, eye_s
-        )
-
-        def coupling(zr, zc, pad):
-            """(b0, b0) block coupling plane zc into plane zr (-1 for padding)."""
-            valid = (zr >= 0) & (zc >= 0)
-            zr_, zc_ = jnp.maximum(zr, 0), jnp.maximum(zc, 0)
-            blk = jnp.einsum(
-                "sjit,sp,tu->pjtsiu", Kz[:, :, :, :, zr_, zc_], eye_s, eye_t
+        self.theta = _theta_layout(nt, bw) if (theta_blocks and nz == 1) else None
+        if self.theta is not None:
+            # Poloidal points couple through the advection stencil only, bw points
+            # either way around the torus: a block tridiagonal chain of groups of bw
+            # points, bordered by the last points.
+            K, p, tail = self.theta
+            self.groups, self.dense = ((0,),), False
+            b1 = ns * nb
+            offsets = np.arange(-bw, bw + 1)
+            cols = (np.arange(nt)[:, None] + offsets[None, :]) % nt
+            tt = np.arange(nt)
+            # P[t, o]: (row (s', i'), column (s, i)) block of point cols[t, o] into t
+            eye_s = jnp.eye(ns)
+            P = jnp.stack(
+                [
+                    jnp.einsum("sjit,sp->tpjsi", Kt[:, :, :, 0, tt, cols[:, o]], eye_s)
+                    for o in range(offsets.size)
+                ],
+                axis=1,
+            ).reshape(nt, offsets.size, b1, b1)
+            P = P.at[:, bw].add(
+                jnp.einsum("sipjt->tpjsi", Kloc[..., 0]).reshape(nt, b1, b1)
             )
-            blk = blk + jnp.where(zr_ == zc_, 1.0, 0.0) * Dp[zr_]
-            blk = blk.reshape(b0, b0)
-            return jnp.where(valid, blk, 0.0) + pad * jnp.eye(b0)
+            # pin the density and energy of each species at the first point
+            pins = np.array([s * nb + i for s in range(ns) for i in pins])
+            tau = jnp.max(jnp.abs(P[0][:, pins, :]), axis=(0, -1))
+            P = P.at[0, bw, pins, pins].add(tau)
+            N = nt * b1
+            P0 = P
+            r, c = _ruiz_scale_band(P, cols)
+            P = r[:, None, :, None] * P * c[cols][:, :, None, :]
 
-        def group_blocks(offsets):
-            """(len(offsets), m, g b0, g b0) blocks coupling group k + offset into k.
+            def pair(tr, tc):
+                """Block of point tc into point tr, zero if they are not coupled."""
+                o = (tc - tr + nt // 2) % nt - nt // 2
+                blk = P[tr, jnp.clip(o, -bw, bw) + bw]
+                return jnp.where(jnp.abs(o) <= bw, blk, 0.0)
 
-            All blocks are built by a single vmapped call, so the block assembly is
-            traced once however many groups there are.
-            """
-            kr = np.tile(np.arange(m), len(offsets))
-            kc = (kr + np.repeat(offsets, m)) % m
-            rows, cols = groups[kr], groups[kc]  # (nblk, g)
-            # padded unknowns are decoupled, with identity rows
-            pad = (kr == kc)[:, None, None] * np.eye(g) * (rows < 0)[:, :, None]
-            zr = np.repeat(rows, g, axis=1)
-            zc = np.tile(cols, (1, g))
-            blocks = jax.vmap(coupling)(
-                jnp.asarray(zr.reshape(-1)),
-                jnp.asarray(zc.reshape(-1)),
-                jnp.asarray(pad.reshape(-1)),
-            )
-            blocks = blocks.reshape(len(offsets), m, g, g, b0, b0)
-            return blocks.transpose(0, 1, 2, 4, 3, 5).reshape(
-                len(offsets), m, g * b0, g * b0
-            )
+            def blocks(rows, cols_):
+                """Dense matrix of the points ``cols_`` into the points ``rows``."""
+                rr, cc = np.repeat(rows, len(cols_)), np.tile(cols_, len(rows))
+                out = jax.vmap(pair)(jnp.asarray(rr), jnp.asarray(cc))
+                out = out.reshape(len(rows), len(cols_), b1, b1).transpose(0, 2, 1, 3)
+                return out.reshape(len(rows) * b1, len(cols_) * b1)
 
-        D = group_blocks([0])[0]
+            def chain(shift):
+                """(K, p b1, p b1) blocks of group k + shift into group k."""
+                kr = np.arange(K)
+                kc = np.clip(kr + shift, 0, K - 1)
+                rr = np.repeat(kr[:, None] * p + np.arange(p), p, axis=1)
+                cc = np.tile(kc[:, None] * p + np.arange(p), (1, p))
+                out = jax.vmap(pair)(jnp.asarray(rr.ravel()), jnp.asarray(cc.ravel()))
+                out = out.reshape(K, p, p, b1, b1).transpose(0, 1, 3, 2, 4)
+                return out.reshape(K, p * b1, p * b1)
 
-        # pin the fluid density and energy of each species at one point, removing the
-        # null space of the ungauged operator; the pins are undone in the Schur step
-        pins = np.array([s * nb * nt + i * nt for s in range(ns) for i in pins])
-        tau = jnp.max(jnp.abs(D[0, pins]), axis=-1)
-        D = D.at[0, pins, pins].add(tau)
-        N = m * g * b0
-
-        if self.dense:
-            r, c = _ruiz_scale(D[0])
-            lu = jax.scipy.linalg.lu_factor(r[:, None] * D[0] * c[None, :])
-            self.factors = (lu, r, c)
+            nch = K * p
+            head, last = np.arange(nch), np.arange(nch, nt)
+            chain_factors = _block_inverse_factor(chain(0), chain(-1), chain(1))
+            Ub = blocks(head, last).reshape(K, p * b1, tail * b1)
+            Y = _block_inverse_solve(chain_factors, Ub).reshape(nch * b1, tail * b1)
+            Vb = blocks(last, head)
+            St = blocks(last, last) - Vb @ Y
+            St_lu = jax.scipy.linalg.lu_factor(St)
+            self.factors = (r, c, chain_factors, Y, Vb, St_lu, P0)
         else:
-            self.factors = block_tridiag_periodic_factor(
-                D, group_blocks([-1])[0], group_blocks([1])[0]
+            groups = _plane_groups(nz, bw if nz > 1 else 1)
+            self.groups = tuple(map(tuple, groups.tolist()))
+            self.dense = groups.shape[0] == 1
+            m, g = groups.shape
+            b0 = ns * nb * nt
+            eye_s, eye_t = jnp.eye(ns), jnp.eye(nt)
+
+            # in plane blocks (z, s', i', t, s, i, t'), without the zeta term
+            Dp = jnp.einsum("sipjtz,tu->zpjtsiu", Kloc, eye_t) + jnp.einsum(
+                "sjizth,sp->zpjtsih", Kt, eye_s
             )
+
+            def coupling(zr, zc, pad):
+                """(b0, b0) block coupling plane zc into plane zr (-1 for padding)."""
+                valid = (zr >= 0) & (zc >= 0)
+                zr_, zc_ = jnp.maximum(zr, 0), jnp.maximum(zc, 0)
+                blk = jnp.einsum(
+                    "sjit,sp,tu->pjtsiu", Kz[:, :, :, :, zr_, zc_], eye_s, eye_t
+                )
+                blk = blk + jnp.where(zr_ == zc_, 1.0, 0.0) * Dp[zr_]
+                blk = blk.reshape(b0, b0)
+                return jnp.where(valid, blk, 0.0) + pad * jnp.eye(b0)
+
+            def group_blocks(offsets):
+                """(len(offsets), m, g b0, g b0) blocks of group k + offset into k.
+
+                All blocks are built by a single vmapped call, so the block assembly is
+                traced once however many groups there are.
+                """
+                kr = np.tile(np.arange(m), len(offsets))
+                kc = (kr + np.repeat(offsets, m)) % m
+                rows, cols = groups[kr], groups[kc]  # (nblk, g)
+                # padded unknowns are decoupled, with identity rows
+                pad = (kr == kc)[:, None, None] * np.eye(g) * (rows < 0)[:, :, None]
+                zr = np.repeat(rows, g, axis=1)
+                zc = np.tile(cols, (1, g))
+                blocks = jax.vmap(coupling)(
+                    jnp.asarray(zr.reshape(-1)),
+                    jnp.asarray(zc.reshape(-1)),
+                    jnp.asarray(pad.reshape(-1)),
+                )
+                blocks = blocks.reshape(len(offsets), m, g, g, b0, b0)
+                return blocks.transpose(0, 1, 2, 4, 3, 5).reshape(
+                    len(offsets), m, g * b0, g * b0
+                )
+
+            D = group_blocks([0])[0]
+
+            # pin the fluid density and energy of each species at one point, removing
+            # the null space of the ungauged operator; the pins are undone in the
+            # Schur step
+            pins = np.array([s * nb * nt + i * nt for s in range(ns) for i in pins])
+            tau = jnp.max(jnp.abs(D[0, pins]), axis=-1)
+            D = D.at[0, pins, pins].add(tau)
+            N = m * g * b0
+
+            if self.dense:
+                r, c = _ruiz_scale(D[0])
+                lu = jax.scipy.linalg.lu_factor(r[:, None] * D[0] * c[None, :])
+                self.factors = (lu, r, c)
+            else:
+                self.factors = block_tridiag_periodic_factor(
+                    D, group_blocks([-1])[0], group_blocks([1])[0]
+                )
 
         # low rank border: sources/constraints, pins and the surface exchange term
         Bm = B.as_matrix().T.reshape(-1, *self.shape)  # (nb, ns, nx, na, nt, nz)
@@ -334,6 +436,9 @@ class _FluidSolver(eqx.Module):
 
     def _to_solver(self, c):
         """Fluid amplitudes (ns, nb, nt, nz) to solver order (group, plane, s, i, t)."""
+        if self.theta is not None:
+            # ordered by poloidal point, then species and shape
+            return jnp.moveaxis(c[..., 0], -1, 0).reshape(-1)
         groups = np.array(self.groups)
         u = jnp.moveaxis(c, -1, 0)[np.maximum(groups, 0)]  # (m, g, ns, nb, nt)
         u = jnp.where(jnp.asarray(groups >= 0)[..., None, None, None], u, 0.0)
@@ -342,12 +447,39 @@ class _FluidSolver(eqx.Module):
     def _from_solver(self, u):
         """Inverse of _to_solver, dropping padding."""
         ns, _, _, nt, _ = self.shape
+        if self.theta is not None:
+            c = u.reshape(nt, ns, self.V.shape[1])
+            return jnp.moveaxis(c, 0, -1)[..., None]
         z = np.array(self.groups).reshape(-1)
         c = u.reshape(-1, ns, self.V.shape[1], nt)[np.flatnonzero(z >= 0)]
         c = c[np.argsort(z[z >= 0])]
         return jnp.moveaxis(c, 0, -1)
 
     def _solve_sparse(self, v):
+        if self.theta is not None:
+            r, c, chain_factors, Y, Vb, St_lu, P0 = self.factors
+            K, nt = self.theta[0], self.shape[3]
+            nch = Y.shape[0]
+            bw = P0.shape[1] // 2
+            cols = (np.arange(nt)[:, None] + np.arange(-bw, bw + 1)[None, :]) % nt
+
+            def direct(v):
+                v = r.reshape(-1) * v
+                y = _block_inverse_solve(chain_factors, v[:nch].reshape(K, -1))
+                y = y.reshape(-1)
+                xt = jax.scipy.linalg.lu_solve(St_lu, v[nch:] - Vb @ y)
+                return c.reshape(-1) * jnp.concatenate([y - Y @ xt, xt])
+
+            def matvec(x):
+                return jnp.einsum("toij,toj->ti", P0, x.reshape(nt, -1)[cols]).reshape(
+                    -1
+                )
+
+            # There is no pivoting between the blocks, which costs accuracy when the
+            # leading blocks are poorly conditioned: a step of iterative refinement
+            # with the matrix itself recovers it.
+            x = direct(v)
+            return x + direct(v - matvec(x))
         if self.dense:
             lu, r, c = self.factors
             return c * jax.scipy.linalg.lu_solve(lu, r * v)
@@ -412,6 +544,7 @@ class FluidOperator(lx.AbstractLinearOperator):
         mesh=None,
         basis=None,
         pins=(0, 1),
+        theta_blocks=False,
     ):
         if weights is None:
             weights = jax.lax.stop_gradient(
@@ -435,6 +568,7 @@ class FluidOperator(lx.AbstractLinearOperator):
             mesh=mesh,
             basis=basis,
             pins=pins,
+            theta_blocks=theta_blocks,
         )
 
     def mv(self, vector):

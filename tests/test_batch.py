@@ -101,17 +101,21 @@ def test_solve_dke_batch(pitchgrid, speedgrid, species2):
         )
 
 
-def test_solve_dke_batch_rotation():
+@pytest.mark.parametrize("blocks", [False, True])
+def test_solve_dke_batch_rotation(blocks):
     """Batch over rotations and species of a rotating plasma, field shared."""
     if os.environ.get("CI"):
         jax.clear_caches()
-    field = miller_field(9)
+    # enough poloidal points for the chain of blocks of the coarse level
+    field = miller_field(11 if blocks else 9)
     pitchgrid, speedgrid = UniformPitchAngleGrid(11), MaxwellSpeedGrid(4)
     species = [rotating_species(T=T) for T in (1e3, 2e3)]
     rotations = [
         Rotation(mach_omega(m), s * mach_omega(m)) for m, s in ((0.5, -2), (1, 0))
     ]
-    opts: dict[str, Any] = dict(rtol=1e-10, coulomb_log=16.0)
+    opts: dict[str, Any] = dict(
+        rtol=1e-10, coulomb_log=16.0, axisymmetric_options={"blocks": blocks}
+    )
     singles = [
         solve_dke(
             field,
@@ -190,7 +194,9 @@ def test_batch_size_estimate(pitchgrid, speedgrid):
     small = _bytes_per_case(
         tok, pitchgrid, speedgrid, 2, {"preconditioner": "axisymmetric", "m": 10}
     )
-    large = _bytes_per_case(tok, pitchgrid, speedgrid, 2, {"preconditioner": "axisymmetric"})
+    large = _bytes_per_case(
+        tok, pitchgrid, speedgrid, 2, {"preconditioner": "axisymmetric"}
+    )
     assert 0 < small < large
     assert _bytes_per_case(tok, pitchgrid, speedgrid, 2, {}) > 0
     if jax.devices()[0].platform == "cpu":

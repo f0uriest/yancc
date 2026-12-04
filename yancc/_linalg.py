@@ -1372,6 +1372,47 @@ def _block_thomas_solve(lus, L, C, r):
     return jax.lax.fori_loop(0, m, backward, y)
 
 
+def _block_inverse_factor(D, L, U):
+    """Factors of a non-periodic block tridiagonal matrix with explicit inverses.
+
+    As _block_thomas_factor, but returns the inverses of the pivot blocks instead of
+    their LU factors, so that a solve is matrix products only. Rows are equilibrated.
+    Returns ``(inv, L, C, s)`` for _block_inverse_solve.
+    """
+    m, b, _ = D.shape
+    L = L.at[0].set(0.0)
+    U = U.at[m - 1].set(0.0)
+    s = _cr_row_scale(D[None], L[None], U[None])[0]
+    D, L, U = D * s[..., None], L * s[..., None], U * s[..., None]
+
+    def eliminate(c_prev, xs):
+        d, l, u = xs
+        inv = jnp.linalg.inv(d - l @ c_prev)
+        c = inv @ u
+        return c, (inv, c)
+
+    _, (inv, C) = jax.lax.scan(eliminate, jnp.zeros((b, b), D.dtype), (D, L, U))
+    return inv, L, C, s
+
+
+def _block_inverse_solve(factors, r):
+    """Solve with the factors of _block_inverse_factor; r has shape (m, b, ...).
+
+    The two sweeps are unrolled: each step is one or two matrix products, far cheaper
+    on a GPU than the bookkeeping of a loop around them.
+    """
+    inv, L, C, s = factors
+    m = r.shape[0]
+    r = s.reshape(s.shape + (1,) * (r.ndim - 2)) * r
+    ys = [inv[0] @ r[0]]
+    for i in range(1, m):
+        ys.append(inv[i] @ (r[i] - L[i] @ ys[-1]))
+    xs = [ys[-1]]
+    for i in range(m - 2, -1, -1):
+        xs.append(ys[i] - C[i] @ xs[-1])
+    return jnp.stack(xs[::-1])
+
+
 @jax.jit
 def block_tridiag_factor(D, L, U):
     """Block LU factorization of a block tridiagonal matrix.

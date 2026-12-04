@@ -219,10 +219,13 @@ with more cases than fit in memory at once:
   case that fails (``info["success"]``, also False for non-finite outputs) does not
   affect the others. ``retry_options`` solves the failed cases a second time with
   other options.
-- For axisymmetric fields the default is ``preconditioner="axisymmetric"`` with ``p1="4z"``
-  and a small Krylov space (``m=40``). Its direct solves are dense and batch well,
-  and with few iterations the Krylov space would otherwise dominate the memory of a
-  case.
+- For axisymmetric fields the default is ``preconditioner="axisymmetric"`` with
+  ``p1="4z"`` and a small Krylov space (``m=24``): it converges in few iterations, and
+  a larger space only costs memory and time. On a GPU its direct solves are products
+  of dense blocks (``axisymmetric_options={"blocks": True}``, the default there),
+  which batch well: the coarse level is factored as a chain of blocks of poloidal
+  points instead of one dense matrix, and the plane solves use explicit inverses of
+  their pivot blocks.
 - On a node with several GPUs run one process for each GPU (``CUDA_VISIBLE_DEVICES``),
   each with its share of the cases, as in ``examples/tokamak_database.py``.
 

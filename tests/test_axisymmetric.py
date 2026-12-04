@@ -108,6 +108,52 @@ def test_axisymmetric_preconditioner(tokamak, pitchgrid, speedgrid, species2, p1
     np.testing.assert_allclose(dot(M.mv(r), s), dot(r, M.T.mv(s)), rtol=1e-8)
 
 
+@pytest.mark.parametrize("p1", ["4d", "4z"])
+def test_axisymmetric_preconditioner_blocks(
+    tokamak, pitchgrid, speedgrid, species2, p1
+):
+    """The direct solves by products of blocks give the same preconditioner."""
+    A = DKE(tokamak, pitchgrid, speedgrid, species2, 1e3, p1=p1, gauge=False)
+    B = DKESources(tokamak, pitchgrid, speedgrid, species2)
+    C = DKEConstraint(tokamak, pitchgrid, speedgrid, species2, True)
+    operator = BorderedOperator(A, B, C)
+    M = AxisymmetricPreconditioner(operator)
+    Mb = AxisymmetricPreconditioner(operator, blocks=True)
+    # the coarse level is a chain of blocks of poloidal points, not one matrix; the
+    # 11 points of this field are too few for the wide upwind stencil, which falls
+    # back to one matrix
+    assert (Mb.coarse.fluid.theta is not None) == (p1 == "4z")
+    assert M.coarse.fluid.theta is None
+    assert Mb.planes.inverses and not M.planes.inverses
+    assert _preconditioner_is_linear(Mb)
+
+    key = jax.random.PRNGKey(1)
+    r = (jax.random.normal(key, (A.in_size(),)), jnp.arange(1.0, 5.0))
+    for x, xb in zip(M.mv(r), Mb.mv(r)):
+        np.testing.assert_allclose(xb, x, rtol=0, atol=1e-8 * np.abs(x).max())
+    # and the same transpose
+    s = (jax.random.normal(jax.random.PRNGKey(2), (A.in_size(),)), jnp.ones(4))
+
+    def dot(a, b):
+        return jnp.vdot(a[0], b[0]) + jnp.vdot(a[1], b[1])
+
+    np.testing.assert_allclose(dot(Mb.mv(r), s), dot(r, Mb.T.mv(s)), rtol=1e-8)
+
+    opts = dict(preconditioner="axisymmetric", p1=p1, rtol=1e-10)
+    sol, info = solve_dke(tokamak, pitchgrid, speedgrid, species2, 1e3, **opts)
+    solb, infob = solve_dke(
+        tokamak,
+        pitchgrid,
+        speedgrid,
+        species2,
+        1e3,
+        axisymmetric_options={"blocks": True},
+        **opts,
+    )
+    assert infob["success"] and abs(int(infob["nmv"]) - int(info["nmv"])) <= 1
+    np.testing.assert_allclose(_fluxes(solb), _fluxes(sol), rtol=1e-7)
+
+
 def test_axisymmetric_preconditioner_errors(
     field, tokamak, pitchgrid, speedgrid, species2
 ):

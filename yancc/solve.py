@@ -376,6 +376,10 @@ def solve_dke(  # noqa: C901
 
           - ``"moments"``: number of Legendre modes in pitch kept in its coarse level,
             at least 3. Default 4.
+          - ``"blocks"``: if True, its direct solves are products of dense blocks
+            only, which is several times faster on a GPU, in particular for batches
+            of solves. Same preconditioner up to rounding. Default True on a GPU and
+            False on a CPU.
     rotation : Rotation, optional
         Toroidal rotation of the plasma, which may be of the order of the thermal
         speeds. Requires an axisymmetric field with ``R`` and ``dRdrho``, and
@@ -441,6 +445,9 @@ def solve_dke(  # noqa: C901
         {} if axisymmetric_options is None else copy.copy(axisymmetric_options)
     )
     moments = axisymmetric_options.pop("moments", 4)
+    blocks = axisymmetric_options.pop("blocks", None)
+    if blocks is None:
+        blocks = jax.devices()[0].platform != "cpu"
     assert len(axisymmetric_options) == 0, (
         "solve_dke got unknown axisymmetric option " + str(axisymmetric_options)
     )
@@ -502,7 +509,7 @@ def solve_dke(  # noqa: C901
     operator = BorderedOperator(A, B, C)
     if axisymmetric:
         if M is None:
-            M = AxisymmetricPreconditioner(operator, moments)
+            M = AxisymmetricPreconditioner(operator, moments, blocks)
         elif not isinstance(M, AxisymmetricPreconditioner):
             raise TypeError(
                 "With preconditioner='axisymmetric', M must be a preconditioner built "

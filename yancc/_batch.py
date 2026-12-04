@@ -107,12 +107,27 @@ def _bytes_per_case(field, pitchgrid, speedgrid, ns, options) -> int:
     # flexible Krylov bases, recycled subspace, operator data and work vectors
     krylov = (2 * (m + 1) + 2 * k + 40) * N
     if options.get("preconditioner") == "axisymmetric":
-        moments = (options.get("axisymmetric_options") or {}).get("moments", 4)
+        axisymmetric_options = options.get("axisymmetric_options") or {}
+        moments = axisymmetric_options.get("moments", 4)
+        blocks = axisymmetric_options.get("blocks")
+        if blocks is None:
+            blocks = jax.devices()[0].platform != "cpu"
         g = 2 if options.get("p1", "4z") != "4d" else 4
-        # block tridiagonal factors of the planes: 3 blocks of (g nt)^2 per group
-        planes = ns * nx * (-(-na // g)) * 3 * (g * nt) ** 2
-        # dense matrix of the coarse level, its factors and their workspace
-        coarse = 4 * (ns * nx * moments * nt) ** 2
+        groups, b = -(-na // g), g * nt
+        nc = ns * nx * moments
+        if blocks:
+            # the Krylov basis is not flexible
+            krylov = (m + 1 + 2 * k + 40) * N
+            # inverses of the pivot blocks and the blocks above them, and as much
+            # again while they are being factored
+            planes = ns * nx * groups * 5 * b**2
+            # chain of blocks of g poloidal points, its border and the matrix itself
+            coarse = (3 * (nt // g) * g**2 + 30 * nt) * nc**2
+        else:
+            # block tridiagonal factors of the planes: 3 blocks of (g nt)^2 per group
+            planes = ns * nx * groups * 3 * b**2
+            # dense matrix of the coarse level, its factors and their workspace
+            coarse = 4 * (nc * nt) ** 2
     else:
         coarse_N = (options.get("multigrid_options") or {}).get("coarse_N", 8000)
         planes, coarse = 30 * N, 4 * coarse_N**2
@@ -194,10 +209,10 @@ def solve_dke_batch(  # noqa: C901
         Print a line for each chunk.
     **options
         Other options of :func:`~yancc.solve_dke`, common to all cases. The default
-        ``preconditioner`` is ``"axisymmetric"`` and the default stencil ``p1`` is ``"4z"``
-        when the fields are axisymmetric. With the axisymmetric preconditioner the default
-        size of the Krylov space is ``m=40``, as it converges in few iterations and
-        the Krylov space is then most of the memory of a case.
+        ``preconditioner`` is ``"axisymmetric"`` and the default stencil ``p1`` is
+        ``"4z"`` when the fields are axisymmetric. With the axisymmetric
+        preconditioner the default size of the Krylov space is ``m=24``, as it
+        converges in few iterations and a larger space only costs memory and time.
 
     Returns
     -------
@@ -243,7 +258,7 @@ def solve_dke_batch(  # noqa: C901
     options.setdefault("preconditioner", "axisymmetric" if tokamak else "multigrid")
     if options["preconditioner"] == "axisymmetric":
         options.setdefault("p1", "4z")
-        options.setdefault("m", 40)
+        options.setdefault("m", 24)
     if outputs is None:
         outputs = _FLUXES + (_ROTATING_FLUXES if rotations is not None else ())
     outputs = tuple(outputs)
