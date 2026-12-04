@@ -6,7 +6,46 @@ v0.0.4
 ### New features
 - New ``Field.from_gvec`` constructor to load a flux surface from a GVEC equilibrium,
   given either a ``gvec.State`` or a GVEC run directory.
+- New preconditioner for axisymmetric fields, ``solve_dke(...,
+  preconditioner="axisymmetric")``: a direct solve on the first Legendre modes in
+  pitch, followed by direct solves on the pitch/theta plane of each species and speed. It
+  takes a similar, small number of iterations at any collisionality and for any
+  stencil, including the centered ones (``p1="4z"``), which converge slowly with the
+  multigrid preconditioner.
 
+- ``solve_dke_batch`` solves many independent cases (fields, species, electric
+  fields, rotations) at once with ``jax.vmap``, in chunks that fit in the memory of the
+  device, and returns only the requested fluxes together with the convergence of each
+  case. Cases that fail do not affect the others and can be solved a second time with
+  other options. Meant for scans and databases on a GPU; see "Many cases at once" in
+  the performance guide and ``examples/tokamak_database.py``.
+
+- ``axisymmetric_options={"blocks": True}`` (the default on a GPU) makes the direct
+  solves of the preconditioner for axisymmetric fields products of dense blocks: the
+  coarse level is a chain of blocks of poloidal points with a step of iterative
+  refinement instead of one dense matrix, and the plane solves use explicit inverses.
+  Same preconditioner up to rounding, about three times the throughput of batches at
+  high resolution on a GPU.
+
+- Toroidal rotation of the plasma in axisymmetric fields, at speeds up to the order of
+  the ion thermal speed: ``solve_dke(..., preconditioner="axisymmetric",
+  rotation=yancc.Rotation(omega, domega_drho))``. The DKE is solved in the rotating
+  frame, with the variation of the potential and of the densities on the surface, the
+  centrifugal and Coriolis forces, the collision operator of the local densities and
+  the drive by the rotation shear. Benchmarked against NEO.
+- ``Field`` has new optional attributes ``R`` and ``dRdrho``, the major radius of its
+  nodes and its radial derivative. They are computed automatically when loading from
+  DESC, VMEC, ``booz_xform`` and IPP ``.bc`` files, and can be passed to ``Field`` and
+  ``Field.from_boozer`` directly.
+- New ``DKESolution`` outputs:
+    - ``"<angular_momentum_flux>"``: radial flux of toroidal angular momentum.
+    - ``"<energy_flux>"``: energy flux in a rotating plasma, in the rotating or the
+      lab frame.
+    - ``"<nondissipative_particle_flux>"``, ``"<nondissipative_heat_flux>"``,
+      ``"<nondissipative_angular_momentum_flux>"``: fluxes in a rotating plasma on a
+      surface without up-down symmetry that do not depend on the solution.
+    - ``"Phi_0"``, ``"n0"``: potential and densities on the surface in a rotating
+      plasma.
 
 ### Bug fixes
 - ``Field.from_vmec``, ``Field.from_booz_xform`` and ``Field.from_ipp_bc`` now find the
