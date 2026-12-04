@@ -10,7 +10,7 @@ import pytest
 
 import yancc
 from yancc import MaxwellSpeedGrid, Rotation, UniformPitchAngleGrid, solve_dke_batch
-from yancc._batch import _bytes_per_case, _default_batch_size
+from yancc._batch import _bytes_per_case, _default_batch_size, _stack
 from yancc.field import Field
 from yancc.solve import solve_dke
 
@@ -186,6 +186,12 @@ def test_solve_dke_batch_errors(field, pitchgrid, speedgrid, species1, species2)
         solve_dke_batch(tok, *grids, species2, np.zeros(2), batch_size=0)
     with pytest.raises(ValueError, match="scalars or have shape"):
         solve_dke_batch(tok, *grids, species2, np.zeros((2, 2)))
+    with pytest.raises(ValueError, match="one leading batch dimension"):
+        rotation = Rotation(np.zeros((2, 2)), np.zeros((2, 2)))
+        solve_dke_batch(tok, *grids, species2, np.zeros(2), rotation=rotation)
+    with pytest.raises(ValueError, match="one leading batch dimension"):
+        uneven = [_stack([sp] * n) for sp, n in zip(species2, (2, 3))]
+        solve_dke_batch(tok, *grids, uneven, np.zeros(2))
 
 
 def test_batch_size_estimate(pitchgrid, speedgrid):
@@ -203,6 +209,22 @@ def test_batch_size_estimate(pitchgrid, speedgrid):
         assert _default_batch_size(7, large) == 7
     else:
         assert 1 <= _default_batch_size(7, large) <= 7
+
+
+def test_batch_size_from_device_memory(monkeypatch):
+    """On an accelerator the chunk is sized from the free memory of the device."""
+
+    class Device:
+        platform = "gpu"
+
+        def memory_stats(self):
+            return {"bytes_limit": 100, "bytes_in_use": 20}
+
+    monkeypatch.setattr(jax, "devices", lambda: [Device()])
+    # half of the 80 free bytes is planned for
+    assert _default_batch_size(7, 10) == 4
+    assert _default_batch_size(3, 10) == 3
+    assert _default_batch_size(7, 1000) == 1
 
 
 def test_vmap_solve_dke_derivatives(pitchgrid, speedgrid):
