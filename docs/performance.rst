@@ -229,22 +229,23 @@ with more cases than fit in memory at once:
 - On a node with several GPUs run one process for each GPU (``CUDA_VISIBLE_DEVICES``),
   each with its share of the cases, as in ``examples/tokamak_database.py``.
 
-Solves per second of D + C + e plasmas in Miller equilibria with ``nx=6``,
-``rtol=1e-6`` and the default batch size, after compilation (20 to 35 s for each batch
-size), on one NVIDIA A100 with 80 GB and on one node with 64 cores of AMD EPYC 7763
-running one single solve at a time in each of 64 processes:
+Solves per second of D + C + e plasmas in Miller equilibria with ``rtol=1e-6`` and the
+default batch size, after compilation (40 to 60 s for each batch size), on one NVIDIA
+A100 with 80 GB and on one node with 64 cores of AMD EPYC 7763 running one single
+solve at a time in each of 64 processes:
 
-==================== ========== ================ =============== ==============
-``nalpha x ntheta``  unknowns   A100, at rest    A100, rotating  CPU, rotating
-==================== ========== ================ =============== ==============
-65 x 41              48k        28               24              29
-257 x 61             282k       7.3              6.1             4.5
-==================== ========== ================ =============== ==============
+========================== ========== ================ =============== ==============
+``nalpha x ntheta x nx``   unknowns   A100, at rest    A100, rotating  CPU, rotating
+========================== ========== ================ =============== ==============
+65 x 41 x 6                48k        65               51              29
+257 x 61 x 6               282k       15               14              4.5
+129 x 81 x 10              313k       9.4              8.7             1.9
+========================== ========== ================ =============== ==============
 
-A case takes about 0.3 GB of device memory at the first resolution and 2 GB at the
-second. Half of the time of a case at the first resolution is the dense factorization
-of the coarse level of the axisymmetric preconditioner, and at the second most of it is in
-the plane solves.
+A case takes about 0.3 GB of device memory at the first resolution, 2 GB at the second
+and 2.6 GB at the third. With the dense blocks on a GPU, the largest part of the time of
+a case at the third resolution is the factorization of the plane solves, followed by
+that of the coarse level.
 
 For derivatives of a batch use ``jax.vmap`` over a function that calls
 :func:`~yancc.solve_dke` directly, as above.
