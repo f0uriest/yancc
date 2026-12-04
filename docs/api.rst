@@ -12,6 +12,7 @@ Solving the Drift Kinetic Equation
     yancc.solve_dke           -- Solve the standard drift kinetic equation.
     yancc.solve_mdke          -- Solve the monoenergetic drift kinetic equation.
     yancc.solve_dke_ambipolar -- Find ambipolar radial electric fields and the corresponding DKE solutions.
+    yancc.solve_dke_batch     -- Solve the drift kinetic equation for many independent cases at once.
 
 Fields and Velocity Grids
 -------------------------

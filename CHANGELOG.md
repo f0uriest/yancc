@@ -13,6 +13,13 @@ Unreleased
   stencil, including the centered ones (``p1="4z"``), which converge slowly with the
   multigrid preconditioner.
 
+- ``solve_dke_batch`` solves many independent cases (fields, species, electric
+  fields, rotations) at once with ``jax.vmap``, in chunks that fit in the memory of the
+  device, and returns only the requested fluxes together with the convergence of each
+  case. Cases that fail do not affect the others and can be solved a second time with
+  other options. Meant for scans and databases on a GPU; see "Many cases at once" in
+  the performance guide and ``examples/tokamak_database.py``.
+
 - Toroidal rotation of the plasma in axisymmetric fields, at speeds up to the order of
   the ion thermal speed: ``solve_dke(..., preconditioner="axisymmetric",
   rotation=yancc.Rotation(omega, domega_drho))``. The DKE is solved in the rotating

@@ -190,6 +190,62 @@ fuses the solves into a single batched linear solve:
 This requires that the grid sizes and species list be the same across the
 batch, since they are static.
 
+Many cases at once
+------------------
+
+:func:`~yancc.solve_dke_batch` does this for the full DKE, for scans and databases
+with more cases than fit in memory at once:
+
+.. code-block:: python
+
+    from yancc import solve_dke_batch
+
+    # fields, species and rotations: one entry for each case
+    results, info = solve_dke_batch(
+        fields, pitchgrid, speedgrid, species, Erho, rotation=rotations, rtol=1e-6
+    )
+    results["<heat_flux>"]   # shape (ncases, ns)
+    info["success"]          # shape (ncases,)
+
+- Each input is given either for every case (a sequence of cases, or one object whose
+  arrays have a leading batch dimension) or once for all cases.
+- The cases are solved ``batch_size`` at a time. By default that is as many as are
+  estimated to fit in half of the free memory of the GPU, and every case on a CPU.
+  Each batch size is compiled once: a last incomplete chunk is padded.
+- Only the requested ``outputs`` are kept, by default the fluxes, flows and bootstrap
+  current, so the distribution functions never leave the device.
+- The Krylov iterations of a chunk run in lockstep until its slowest case converges.
+  Converged cases are frozen and take the same number of iterations as alone, and a
+  case that fails (``info["success"]``, also False for non-finite outputs) does not
+  affect the others. ``retry_options`` solves the failed cases a second time with
+  other options.
+- For axisymmetric fields the default is ``preconditioner="axisymmetric"`` with ``p1="4z"``
+  and a small Krylov space (``m=40``). Its direct solves are dense and batch well,
+  and with few iterations the Krylov space would otherwise dominate the memory of a
+  case.
+- On a node with several GPUs run one process for each GPU (``CUDA_VISIBLE_DEVICES``),
+  each with its share of the cases, as in ``examples/tokamak_database.py``.
+
+Solves per second of D + C + e plasmas in Miller equilibria with ``nx=6``,
+``rtol=1e-6`` and the default batch size, after compilation (20 to 35 s for each batch
+size), on one NVIDIA A100 with 80 GB and on one node with 64 cores of AMD EPYC 7763
+running one single solve at a time in each of 64 processes:
+
+==================== ========== ================ =============== ==============
+``nalpha x ntheta``  unknowns   A100, at rest    A100, rotating  CPU, rotating
+==================== ========== ================ =============== ==============
+65 x 41              48k        28               24              29
+257 x 61             282k       7.3              6.1             4.5
+==================== ========== ================ =============== ==============
+
+A case takes about 0.3 GB of device memory at the first resolution and 2 GB at the
+second. Half of the time of a case at the first resolution is the dense factorization
+of the coarse level of the axisymmetric preconditioner, and at the second most of it is in
+the plane solves.
+
+For derivatives of a batch use ``jax.vmap`` over a function that calls
+:func:`~yancc.solve_dke` directly, as above.
+
 Differentiation
 ---------------
 

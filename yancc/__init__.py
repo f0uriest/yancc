@@ -3,6 +3,7 @@
 from jax import config
 
 from . import _version, field, rotation, solution, solve, species, velocity_grids
+from ._batch import solve_dke_batch
 from .field import Field
 from .rotation import Rotation
 from .solution import DKESolution, MDKESolution
@@ -43,6 +44,7 @@ __all__ = [
     # solvers
     "solve_dke",
     "solve_dke_ambipolar",
+    "solve_dke_batch",
     "solve_mdke",
     # fields and velocity grids
     "Field",
