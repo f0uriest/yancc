@@ -107,6 +107,13 @@ def test_axisymmetric_preconditioner(tokamak, pitchgrid, speedgrid, species2, p1
 
     np.testing.assert_allclose(dot(M.mv(r), s), dot(r, M.T.mv(s)), rtol=1e-8)
 
+    # the dense matrix is the same operator, on vectors of the same structure
+    assert M.out_structure() == M.in_structure()
+    Mr = M.as_matrix() @ jnp.concatenate(r)
+    np.testing.assert_allclose(
+        Mr, jnp.concatenate(M.mv(r)), rtol=0, atol=1e-10 * float(jnp.max(jnp.abs(Mr)))
+    )
+
 
 @pytest.mark.parametrize("p1", ["4d", "4z"])
 def test_axisymmetric_preconditioner_blocks(
@@ -191,6 +198,19 @@ def test_axisymmetric_preconditioner_errors(
             1e3,
             preconditioner="axisymmetric",
             axisymmetric_options={"moments": 9},
+        )
+    mesh = jax.make_mesh(
+        (1, 1), ("species", "speed"), axis_types=(jax.sharding.AxisType.Auto,) * 2
+    )
+    with pytest.raises(ValueError, match="mesh"):
+        solve_dke(
+            tokamak,
+            pitchgrid,
+            speedgrid,
+            species2,
+            1e3,
+            preconditioner="axisymmetric",
+            mesh=mesh,
         )
     # a preconditioner of the wrong kind would be bordered wrongly
     M = AxisymmetricPreconditioner(operator(tokamak))
